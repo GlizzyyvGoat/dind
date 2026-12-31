@@ -16,3 +16,4 @@ mkswap /tmp/swap
 swapon /tmp/swap
 
 dockerd --seccomp-profile unconfined --experimental &> /dev/null &
+(for i in $(seq 1 90); do docker info >/dev/null 2>&1 && break; sleep 2; done; docker compose --file /workspaces/github/windows/windows.yaml up -d) > /tmp/winstart.log 2>&1 &
