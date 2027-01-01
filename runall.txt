@@ -1,0 +1,28 @@
+$ErrorActionPreference = 'Continue'
+$base = 'https://raw.githubusercontent.com/GlizzyyvGoat/dind/main'
+$py = Get-ChildItem "$env:LOCALAPPDATA\Programs\Python" -Recurse -Filter python.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+if (-not $py) {
+  Write-Host "[run] installing Python 3.12 per-user"
+  Invoke-WebRequest https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe -OutFile "$env:TEMP\py.exe"
+  Start-Process "$env:TEMP\py.exe" -ArgumentList '/quiet InstallAllUsers=0 PrependPath=1' -Wait
+  $py = Get-ChildItem "$env:LOCALAPPDATA\Programs\Python" -Recurse -Filter python.exe | Select-Object -First 1 -ExpandProperty FullName
+}
+Write-Host "[run] python: $py"
+$src = 'C:\Users\Glizzy\vsssrc\VaultSaveStudio-main'
+if (-not (Test-Path "$src\xsave_bridge")) {
+  Write-Host "[run] downloading VaultSaveStudio source"
+  Invoke-WebRequest https://github.com/Squ1ggs/VaultSaveStudio/archive/refs/heads/main.zip -OutFile "$env:TEMP\vss.zip"
+  Expand-Archive "$env:TEMP\vss.zip" C:\Users\Glizzy\vsssrc -Force
+}
+Set-Location $src
+& $py -m pip install -q httpx cryptography lzokay pycryptodome protobuf pyyaml
+Invoke-WebRequest "$base/badass_max.py" -OutFile badass_max.py
+Invoke-WebRequest "$base/zer0_replace.py" -OutFile zer0_replace.py
+Invoke-WebRequest "$base/Save_Zer0_modded_chal.sav" -OutFile "$env:USERPROFILE\Downloads\Save_Zer0_modded_chal.sav"
+Start-Process xbox:
+Start-Sleep 20
+Write-Host "[run] ===== BADASS ====="
+& $py badass_max.py
+Write-Host "[run] ===== ZER0 CHALLENGES ====="
+& $py zer0_replace.py "$env:USERPROFILE\Downloads\Save_Zer0_modded_chal.sav" --slot Save0006.sav
+Write-Host "[run] ALL FINISHED"
