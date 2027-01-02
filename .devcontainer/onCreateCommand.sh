@@ -26,20 +26,7 @@ chmod +x /usr/local/bin/kill
 chmod +x /usr/local/bin/start-tailscale
 
 df -h / /tmp /workspaces || true
-for n in 001 002 003 004 005; do
-  wget --quiet https://github.com/ItzLevvie/artifacts/releases/download/29599-1/data.7z.$n --output-document /tmp/$REPOSITORY/windows/data.7z.$n
-done
-
-7z x /tmp/$REPOSITORY/windows/data.7z.001 -o/tmp/$REPOSITORY/windows
-rm --force /tmp/$REPOSITORY/windows/data.7z.00*
-# convert straight into the final location (sparse), keep only ONE copy of the disk
-qemu-img convert -p -O raw -o preallocation=off /tmp/$REPOSITORY/windows/data.vhdx /workspaces/$REPOSITORY/windows/data.img
-rm --force /tmp/$REPOSITORY/windows/data.vhdx
-df -h / /tmp /workspaces || true
-
-{
-    echo "data.img"
-} > /workspaces/$REPOSITORY/windows/windows.boot
+# fresh unattended Windows 11 Pro install by dockurr (no prebuilt image copies)
 
 {
     echo "services:"
@@ -51,8 +38,9 @@ df -h / /tmp /workspaces || true
     echo "      RAM_SIZE: $(free --gibi | grep 'Mem:' | awk '{print $7}')G"
     echo "      DISK_SIZE: 64G"
     echo "      ALLOCATE: \"N\""
-    echo "      DISK2_SIZE: 16G"
-    echo "      BOOT_MODE: windows"
+    echo "      VERSION: \"11\""
+    echo "      USERNAME: \"Glizzy\""
+    echo "      PASSWORD: \"admin\""
     echo "      TPM: Y"
     echo "      KVM: Y"
     echo "      RAM_CHECK: N"
@@ -76,7 +64,6 @@ df -h / /tmp /workspaces || true
     echo "      - seccomp=unconfined"
     echo "    volumes:"
     echo "      - /workspaces/$REPOSITORY/windows:/storage"
-    echo "      - /tmp/$REPOSITORY/windows:/storage2"
     echo "      - /workspaces/$REPOSITORY:/data"
     echo "    privileged: true"
     echo "    restart: on-failure"
