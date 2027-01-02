@@ -1565,11 +1565,25 @@ def plan_new_hero(root, manifest, rows, heroes, log_notes, *, cls, hardcore, nam
     if shared:
         # heroes are atoms inside one shared container
         nm = find_id_naming([(r["atom_name"], read_hero(r["top"])["id"]) for r in heroes])
-        if not nm:
-            raise Abort("hero atom names do not follow a recognisable id pattern; cannot name a new hero safely")
-        label, fn = nm
-        atom_name = fn(new_id)
         blob = heroes[0]["blob"]
+        if nm:
+            label, fn = nm
+            atom_name = fn(new_id)
+        else:
+            # Xbox layout seen 2027-01-02: atoms named '<prefix>hero-<N>' with N = 0..k sequential (not the hero id)
+            seq = [re.match(r"^(.*?)(\d+)$", r["atom_name"]) for r in heroes]
+            if not all(seq) or len({m.group(1) for m in seq}) != 1:
+                raise Abort("hero atom names do not follow a recognisable id pattern; cannot name a new hero safely")
+            pre = seq[0].group(1)
+            taken = set()
+            for a in blob["atoms"]:
+                m = re.match(r"^" + re.escape(pre) + r"(\d+)$", a["atom_name"])
+                if m:
+                    taken.add(int(m.group(1)))
+            nxt = max(taken) + 1
+            atom_name = f"{pre}{nxt}"
+            label = f"sequential index ({pre}N, next {nxt})"
+            log_notes.append(f"hero atoms are sequentially numbered; new hero stored as {atom_name!r}")
         if any(a["atom_name"] == atom_name for a in blob["atoms"]):
             raise Abort(f"atom {atom_name!r} already exists")
         from xsave_bridge.util import atomic_write_bytes, atomic_write_json, sanitize_segment
