@@ -1,0 +1,27 @@
+$ErrorActionPreference = 'Continue'
+Write-Host "[setup] Python"
+$py = Get-ChildItem "$env:LOCALAPPDATA\Programs\Python" -Recurse -Filter python.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+if (-not $py) {
+  Invoke-WebRequest https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe -OutFile "$env:TEMP\py.exe"
+  Start-Process "$env:TEMP\py.exe" -ArgumentList '/quiet InstallAllUsers=0 PrependPath=1' -Wait
+  $py = Get-ChildItem "$env:LOCALAPPDATA\Programs\Python" -Recurse -Filter python.exe | Select-Object -First 1 -ExpandProperty FullName
+}
+Write-Host "[setup] python: $py"
+$src = 'C:\Users\Glizzy\vsssrc\VaultSaveStudio-main'
+if (-not (Test-Path "$src\xsave_bridge")) {
+  Write-Host "[setup] VaultSaveStudio source"
+  Invoke-WebRequest https://github.com/Squ1ggs/VaultSaveStudio/archive/refs/heads/main.zip -OutFile "$env:TEMP\vss.zip"
+  New-Item -ItemType Directory -Force C:\Users\Glizzy\vsssrc | Out-Null
+  Expand-Archive "$env:TEMP\vss.zip" C:\Users\Glizzy\vsssrc -Force
+}
+Set-Location $src
+& $py -m pip install -q httpx cryptography lzokay pycryptodome protobuf pyyaml
+Write-Host "[setup] Xbox app"
+$x = Get-AppxPackage Microsoft.GamingApp -ErrorAction SilentlyContinue
+if (-not $x) {
+  winget install --id 9MV0B5HZVK9Z --source msstore --accept-package-agreements --accept-source-agreements --silent
+}
+Get-AppxPackage Microsoft.GamingApp | Select-Object Name, Version
+Get-AppxPackage Microsoft.GamingServices | Select-Object Name, Version
+Start-Process xbox:
+Write-Host "[setup] ALL FINISHED"
