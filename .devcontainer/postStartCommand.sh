@@ -1,4 +1,5 @@
 export REPOSITORY=github
+export PATH=/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
 LOG=/workspaces/$REPOSITORY/poststart.log
 exec >> $LOG 2>&1
 echo "==== postStart $(date)"
