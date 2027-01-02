@@ -1,4 +1,6 @@
 $ErrorActionPreference = 'Continue'
+# Class of the new level-70 HARDCORE hero (GlizzyHC): barbarian crusader demonhunter monk witchdoctor wizard necromancer
+$HCCLASS = 'barbarian'
 $base = 'https://raw.githubusercontent.com/GlizzyyvGoat/dind/main'
 $py = Get-ChildItem "$env:LOCALAPPDATA\Programs\Python" -Recurse -Filter python.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
 Write-Host "[d3] python: $py"
@@ -18,12 +20,13 @@ Start-Sleep 20
 & $py d3_make.py --list 2>&1 | Tee-Object -FilePath "$D\d3_list.txt"
 if ($LASTEXITCODE -ne 0) { Write-Host "[d3] LIST FAILED - nothing uploaded. See d3_list.txt"; return }
 
-# STEP 2 (safe): build + verify every change locally (all 7 classes, OP stats, stash only), no upload
-& $py d3_make.py --add-necro --classes all --dry 2>&1 | Tee-Object -FilePath "$D\d3_dry.txt"
+# STEP 2 (safe): build + verify every change locally (all 7 classes, OP stats, stash only), no upload.
+# Adds Necromancer 'Glizzy' and hardcore $HCCLASS 'GlizzyHC' as NEW heroes; existing heroes are only levelled.
+& $py d3_make.py --add-necro --add-hero $HCCLASS --hardcore --classes all --dry 2>&1 | Tee-Object -FilePath "$D\d3_dry.txt"
 if ($LASTEXITCODE -ne 0) { Write-Host "[d3] DRY RUN FAILED - upload skipped, nothing changed on the Xbox. See d3_dry.txt"; return }
 
 # STEP 3 (writes to the Xbox cloud): only runs because the dry run above succeeded.
 # Diablo III must be closed on every device (no Quick Resume).
-& $py d3_make.py --add-necro --classes all 2>&1 | Tee-Object -FilePath "$D\d3_upload.txt"
+& $py d3_make.py --add-necro --add-hero $HCCLASS --hardcore --classes all 2>&1 | Tee-Object -FilePath "$D\d3_upload.txt"
 if ($LASTEXITCODE -ne 0) { Write-Host "[d3] UPLOAD STOPPED - see d3_upload.txt (your backup is in Desktop\d3_backup_<time>)"; return }
 Write-Host "[d3] ALL FINISHED"

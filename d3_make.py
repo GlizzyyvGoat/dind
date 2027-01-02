@@ -18,6 +18,8 @@ What it changes (everything else is kept byte-for-byte and checked):
       (byte-compared; any difference aborts).
   * --add-necro: if no Necromancer exists, a new one cloned from an existing hero, with empty gear,
     no skills, level 70 (stops if the layout makes that look unsafe).
+  * --add-hero CLASS --hardcore: same for a new hardcore hero (default name GlizzyHC), plus the Hardcore partition.
+  * new heroes are always ADDED as new files; the hero ids after a run must equal the ids before + the new ones.
 
 Save format (public research): console account.dat / heroes/*.dat are protobuf (D3.Account.SavedDefinition /
 D3.Hero.SavedDefinition) behind a rolling XOR (key 0x305F92D82EC9A01B, the ciphertext byte is shifted into the
@@ -39,6 +41,11 @@ Options:
   --unlock-stash / --no-unlock-stash   raise the stash-size attribute (-4096) when the new items need room
                         (default on, only when that attribute is present and consistent)
   --add-necro  --necro-name NAME (Glizzy)  --necro-template HEROID  --necro-female / --necro-male
+  --add-hero CLASS --hardcore [--hero-name NAME (GlizzyHC)] [--hero-template HEROID]
+                        new level-70 HARDCORE hero of CLASS (barbarian crusader demonhunter monk witchdoctor wizard
+                        necromancer), cloned like --add-necro with player_flags bit 0x1 + hero_profile.hardcore set.
+                        The Hardcore partition (1) gets gold/paragon and the OP sets of ALL classes in its stash; it is
+                        created if missing (stops if that looks unsafe). Existing heroes are never replaced.
   --title-id ID  --force (continue past soft layout warnings; never past a failed byte check)
 """
 from __future__ import annotations
@@ -301,6 +308,9 @@ CLASS_NAMES = ["Barbarian", "Crusader", "DemonHunter", "Monk", "WitchDoctor", "W
 CLASS_GBID = {n: gbid_hash(n) for n in CLASS_NAMES}          # Necromancer = -1924295443
 GBID_CLASS = {v: k for k, v in CLASS_GBID.items()}
 
+HERO_CLASS_ARGS = {"barbarian": "Barbarian", "berserker": "Barbarian", "crusader": "Crusader",
+                   "demonhunter": "DemonHunter", "monk": "Monk", "witchdoctor": "WitchDoctor", "wizard": "Wizard",
+                   "necromancer": "Necromancer"}
 PARTITION_NAMES = {0: "Softcore", 1: "Hardcore", 2: "Softcore Seasonal", 3: "Hardcore Seasonal"}  # D3Edit order
 
 ATTR_HERO_LEVEL = -4016      # D3Edit save_hero
@@ -991,8 +1001,11 @@ def most_common(vals, default):
 
 
 def mod_account(top, *, gold, paragon, max_mats, items_by_partition, quality, unlock_stash, used_ids, donors,
-                partitions_sel, rng, force):
-    """Returns (new top, report list). items_by_partition: [(class, name, gbid)] applied to each partition."""
+                partitions_sel, rng, force, plan_for_pid=None):
+    """Returns (new top, report list). items_by_partition: [(class, name, gbid)] applied to each partition;
+    plan_for_pid {pid: plan} overrides it for single partitions (e.g. all classes in the Hardcore stash)."""
+    plan_default = items_by_partition
+    plan_for_pid = plan_for_pid or {}
     rep = []
     new = list(top)
     acc = read_account(top)
@@ -1008,6 +1021,7 @@ def mod_account(top, *, gold, paragon, max_mats, items_by_partition, quality, un
             rep.append(f"[{pname}] skipped (--partitions)")
             continue
         p2 = list(pf)
+        items_by_partition = plan_for_pid.get(pid, plan_default)
         # ---- gold / materials
         cd = get1(p2, 9)
         if cd is not None and (gold is not None or max_mats is not None):
@@ -1101,7 +1115,8 @@ def mod_account(top, *, gold, paragon, max_mats, items_by_partition, quality, un
             if season is None:
                 season = ((acc["digest"] or {}).get("season_id") or 0) if pid in (2, 3) else 0
             hardcore = most_common([e["hardcore"] for e in existing], pid in (1, 3))
-            id_high = most_common([e.get("id_high") for e in existing], 1)
+            id_high = most_common([e.get("id_high") for e in existing],
+                                  most_common([i.get("id_high") for q in acc["partitions"] for i in q["items"]], 1))
             newf = []
             placed = []
             for (cls, name, gbid, aff, grp), s in zip(todo, cand):
@@ -1152,21 +1167,124 @@ def mod_account(top, *, gold, paragon, max_mats, items_by_partition, quality, un
     return new, rep, part_rule
 
 
-# ---------------------------------------------------------------------------------------------- new necromancer
-def make_necro(template_top, *, new_id, name, level, gender_bit):
-    """Clone a hero: new id/name/class/level, no items, no skills/passives/cube powers/loadouts."""
+# ---------------------------------------------------------------------------------------------- hardcore partition
+HC_PARTITION = 1
+DEPRECATED_HC_FIELDS = (4, 6, 8, 15, 18)   # Account.SavedDefinition deprecated_*_hardcore (pre-partition saves)
+
+
+def ensure_hc_partition(top):
+    """Make sure AccountPartition 1 (non-seasonal Hardcore) exists. If it does, nothing changes.
+    Otherwise add a minimal one modelled on partition 0: partition_id 1, saved_attributes with partition 0's
+    gb_handle and stash-size attribute, an empty ItemList, partition 0's accepted_license_bits, alt_level 0 and a
+    gold entry of 0 (mod_account then sets gold/paragon/items). Digest.alt_levels gets a 0 for index 1 when it has
+    exactly one entry. Stops when that looks unsafe. -> (new top, notes)"""
+    parts = getall(top, 20)
+    pids = [get1(p.msg(), 1).i() for p in parts]
+    if HC_PARTITION in pids:
+        return top, []
+    why = []
+    if len(pids) != len(set(pids)):
+        why.append(f"partition ids repeat {pids}")
+    if 0 not in pids:
+        why.append("there is no Softcore partition 0 to model it on")
+    dep = [n for n in DEPRECATED_HC_FIELDS if get1(top, n) is not None]
+    if dep:
+        why.append(f"the account still has the old pre-partition hardcore fields {dep}")
+    dg = get1(top, 2)
+    alt = [f.u() for f in getall(dg.msg(), 9) if f.wt == 0] if dg is not None else None
+    if dg is None:
+        why.append("the account has no digest")
+    elif len(alt) > HC_PARTITION and alt[HC_PARTITION] != 0:
+        why.append(f"Digest.alt_levels[1] = {alt[HC_PARTITION]} although no Hardcore partition exists (inconsistent)")
+    p0f = parts[pids.index(0)] if 0 in pids else None
+    p0 = p0f.msg() if p0f is not None else []
+    sa0 = get1(p0, 2)
+    if p0f is not None and sa0 is None:
+        why.append("partition 0 has no saved_attributes to model on")
+    if why:
+        raise Abort("creating the Hardcore partition looks unsafe: " + "; ".join(why) +
+                    ". Create one hardcore hero in game once (so the game makes the Hardcore partition), then re-run.")
+    notes = []
+    sa0f = sa0.msg()
+    gbh = get1(sa0f, 1)
+    attrs = ([gbh] if gbh is not None else [])
+    size0 = {k: v for k, v, _ in attrs_of(sa0f)}.get(ATTR_STASH_SIZE)
+    if isinstance(size0, int) and 0 < size0 <= MAX_TABS * TAB_SQ and size0 % TAB_SQ == 0:
+        attrs.append(fm(2, [fs(1, ATTR_STASH_SIZE), fs(2, size0)]))
+        notes.append(f"new Hardcore partition: stash squares {size0} (copied from Softcore; raised later if needed)")
+    else:
+        attrs.append(fm(2, [fs(1, ATTR_STASH_SIZE), fs(2, TAB_SQ)]))
+        notes.append(f"new Hardcore partition: stash squares {TAB_SQ} (Softcore's {size0!r} not usable)")
+    gold0 = None
+    cd0 = get1(p0, 9)
+    if cd0 is not None:
+        for c in getall(cd0.msg(), 1):
+            cf = c.msg()
+            if (get1(cf, 3).u() if get1(cf, 3) else 0) == 0 and get1(cf, 2) is not None:
+                gold0 = replace_field(cf, get1(cf, 2), fv(2, 0))
+                break
+    if gold0 is None:
+        gold0 = [fv(2, 0), fv(3, 0)]
+    pf = [fv(1, HC_PARTITION), fm(2, attrs), fm(3, b"")]
+    if get1(p0, 7) is not None:
+        pf.append(get1(p0, 7))                          # accepted_license_bits, same account
+    pf += [fv(8, 0), fm(9, [fm(1, gold0)])]
+    newp = fm(20, pf)
+    # insert after the last partition with a lower id (keeps id order), else before the first partition
+    out = list(top)
+    lower = [k for k, f in enumerate(out) if f.num == 20 and get1(f.msg(), 1).i() < HC_PARTITION]
+    pos = (lower[-1] + 1) if lower else next(k for k, f in enumerate(out) if f.num == 20)
+    out.insert(pos, newp)
+    if alt is not None and len(alt) == HC_PARTITION:
+        d = dg.msg()
+        last9 = max(k for k, f in enumerate(d) if f.num == 9 and f.wt == 0)
+        d2 = d[:last9 + 1] + [fv(9, 0)] + d[last9 + 1:]
+        out = replace_field(out, dg, fm(2, d2))
+        notes.append("Digest.alt_levels extended with an entry for Hardcore")
+    elif alt is not None and len(alt) < HC_PARTITION:
+        notes.append("Digest.alt_levels is empty; left alone")
+    # byte check: every old top-level field is still there, identical and in order; only the one partition
+    # was inserted and the digest only gained an alt_levels entry
+    rest = [f for k, f in enumerate(out) if k != pos]
+    diff_fields(top, rest, {2: {9: "append"}})
+    if [f.raw for f in rest if f.num != 2] != [f.raw for f in top if f.num != 2]:
+        raise Abort("byte check failed while adding the Hardcore partition")
+    chk = read_account(pb_parse(pb_ser(out)))
+    if sorted(p["id"] for p in chk["partitions"]) != sorted(pids + [HC_PARTITION]):
+        raise Abort("Hardcore partition self-check failed")
+    notes.insert(0, "Hardcore partition 1 did not exist; created (partition_id, attributes, empty stash, gold entry)")
+    return pb_parse(pb_ser(out)), notes
+
+
+# ---------------------------------------------------------------------------------------------- new heroes
+PF_HARDCORE = 0x01   # Digest.player_flags bit: DiIiS ToonFlags.Hardcore (Toon.cs: Digest ORs it in when IsHardcore)
+PF_FEMALE = 0x02     # DiIiS / Mooege ToonFlags.Female
+PF_FALLEN = 0x08     # DiIiS ToonFlags.Fallen (dead hardcore hero in the Hall of the Fallen)
+
+
+def is_hc(h) -> bool:
+    return h.get("hardcore") is True or bool((h.get("player_flags") or 0) & PF_HARDCORE)
+
+
+def make_hero(template_top, *, cls, new_id, name, level, gender_bit, hardcore):
+    """Clone a hero: new id/name/class/level, no items, no skills/passives/cube powers/loadouts.
+    hardcore=True sets Digest.player_flags bit 0x1 and ConsoleData.hero_profile.hardcore (field 7), clears the
+    Fallen bit 0x8 and season_created (-> the non-seasonal Hardcore partition 1). hardcore=False clears both."""
     top = list(template_top)
     dg = get1(top, 2)
     d = dg.msg()
     tid = entity(get1(d, 2).msg())
     d, _ = set_or_insert(d, 2, fm(2, [fv(1, new_id[0]), fv(2, new_id[1])]))
     d, _ = set_or_insert(d, 3, fm(3, name.encode("utf-8")))
-    d, _ = set_or_insert(d, 4, ff32(4, CLASS_GBID["Necromancer"]))
+    d, _ = set_or_insert(d, 4, ff32(4, CLASS_GBID[cls]))
     d, _ = set_or_insert(d, 5, fs(5, level))
+    pf = get1(d, 6)
+    flags = pf.u() if pf else 0
     if gender_bit is not None:
-        pf = get1(d, 6)
-        flags = pf.u() if pf else 0
-        flags = (flags | 0x2) if gender_bit else (flags & ~0x2)
+        flags = (flags | PF_FEMALE) if gender_bit else (flags & ~PF_FEMALE)
+    flags = (flags | PF_HARDCORE) if hardcore else (flags & ~PF_HARDCORE)
+    flags &= ~PF_FALLEN
+    if pf is not None or flags:
         d, _ = set_or_insert(d, 6, fv(6, flags))
     ve = get1(d, 7)
     if ve is not None:
@@ -1174,7 +1292,9 @@ def make_necro(template_top, *, new_id, name, level, gender_bit):
     for num in (15,):                                   # time_played -> 0
         if get1(d, num) is not None:
             d = replace_field(d, get1(d, num), fv(num, 0))
-    d = [f for f in d if f.num not in (25,)]            # highest_solo_rift_completed
+    d = [f for f in d if f.num not in (19, 25)]         # delete_time, highest_solo_rift_completed
+    if hardcore and get1(d, 22) is not None:            # season_created -> 0 (non-seasonal hardcore)
+        d = replace_field(d, get1(d, 22), fv(22, 0))
     if get1(d, 24) is not None:                         # original_hero_id
         d = replace_field(d, get1(d, 24), fm(24, [fv(1, new_id[0]), fv(2, new_id[1])]))
     top = replace_field(top, dg, fm(2, d))
@@ -1194,20 +1314,35 @@ def make_necro(template_top, *, new_id, name, level, gender_bit):
         if hp is not None:
             h = [f for f in hp.msg() if f.num not in (19, 20, 21, 22, 23, 24, 41)]
             h, _ = set_or_insert(h, 4, fv(4, level))
+            if hardcore or get1(h, 7) is not None:
+                h, _ = set_or_insert(h, 7, fv(7, 1 if hardcore else 0))
             if get1(h, 27) is not None:
                 h = replace_field(h, get1(h, 27), fm(27, [fv(1, new_id[0]), fv(2, new_id[1])]))
             c = replace_field(c, hp, fm(1, h))
+        elif hardcore:
+            c = [fm(1, [fv(4, level), fv(7, 1)])] + list(c)
         c = [f for f in c if f.num != 3]                 # killer_name
         top = replace_field(top, cdat, fm(10, c))
+    elif hardcore:
+        top, _ = set_or_insert(top, 10, fm(10, [fm(1, [fv(4, level), fv(7, 1)])]))
     if get1(top, 11) is not None:
         top = replace_field(top, get1(top, 11), fm(11, b""))  # no loadouts
     out = pb_ser(top)
     h = read_hero(pb_parse(out))
-    if h["class"] != "Necromancer" or h["level"] != level or h["items"] or h["id"] != tuple(new_id):
-        raise Abort("new Necromancer self-check failed")
+    if h["class"] != cls or h["level"] != level or h["items"] or h["id"] != tuple(new_id) or h["name"] != name:
+        raise Abort(f"new {cls} self-check failed")
+    if hardcore and not (h["hardcore"] is True and (h["player_flags"] or 0) & PF_HARDCORE and not h["season_created"]):
+        raise Abort(f"new hardcore {cls} self-check failed (hardcore flags not set)")
+    if not hardcore and is_hc(h):
+        raise Abort(f"new {cls} self-check failed (still hardcore)")
     if entity_bytes(*tid) in out and tid != tuple(new_id):
         raise Abort("template hero id still present inside the new hero (unknown reference); hero creation looks unsafe")
     return pb_parse(out)
+
+
+def make_necro(template_top, *, new_id, name, level, gender_bit):
+    return make_hero(template_top, cls="Necromancer", new_id=new_id, name=name, level=level, gender_bit=gender_bit,
+                     hardcore=False)
 
 
 # ==============================================================================================
@@ -1284,7 +1419,8 @@ def print_inventory(manifest, rows):
         h = read_hero(r["top"])
         eq = [i for i in h["items"] if i["item_slot"] not in (INVENTORY_SLOT, None)]
         log(f"HERO ({r['container']}/{r['atom_name']}): {h['name']!r} {h['class']} level {h['level']} id {hx(h['id'])} "
-            f"flags={h['player_flags']} season_created={h['season_created']} hardcore={h['hardcore']} "
+            f"flags={h['player_flags']} (hc bit {int(bool((h['player_flags'] or 0) & PF_HARDCORE))}) "
+            f"season_created={h['season_created']} hardcore={h['hardcore']} "
             f"attr-4016={h['attrs'].get(ATTR_HERO_LEVEL)} items: {len(eq)} equipped/other, "
             f"{len(h['items']) - len(eq)} inventory")
 
@@ -1349,27 +1485,50 @@ def find_id_naming(names_and_ids):
     return None
 
 
-def plan_necro(root, manifest, rows, accs, heroes, args, log_notes):
-    """Stage a new Necromancer atom/container. -> (change_key, blob_is_new_container, new atom info)"""
+def plan_necro(root, manifest, rows, accs, heroes, args, log_notes, reserved=None):
+    """Stage a new (softcore) Necromancer unless any Necromancer exists."""
     if any(read_hero(r["top"])["class"] == "Necromancer" for r in heroes):
         return None
+    gender = True if args.get("necro_female") else (False if args.get("necro_male") else None)
+    return plan_new_hero(root, manifest, rows, heroes, log_notes, cls="Necromancer", hardcore=False,
+                         name=args.get("necro_name") or "Glizzy", level=args["level"],
+                         template_arg=args.get("necro_template"), gender=gender, reserved=reserved or set(),
+                         tag="NECRO")
+
+
+def plan_new_hero(root, manifest, rows, heroes, log_notes, *, cls, hardcore, name, level, template_arg, gender,
+                  reserved, tag):
+    """Stage a brand-new hero atom/container next to the existing ones (never reuses an existing id, atom or
+    container). reserved = ids of heroes already created in this run.
+    -> dict(key, path, new_atom, new_container, new_id)"""
+    if level is None:
+        level = 70
     if not heroes:
-        raise Abort("--add-necro needs at least one existing hero to clone")
+        raise Abort(f"creating a {cls} needs at least one existing hero to clone")
     hinfo = [(r, read_hero(r["top"])) for r in heroes]
-    tmpl_arg = args.get("necro_template")
-    if tmpl_arg:
-        cand = [x for x in hinfo if hx(x[1]["id"]).endswith(tmpl_arg.lower()) or f"{x[1]['id'][1]:x}" == tmpl_arg.lower()]
+    if template_arg:
+        cand = [x for x in hinfo if hx(x[1]["id"]).endswith(template_arg.lower()) or f"{x[1]['id'][1]:x}" == template_arg.lower()]
         if len(cand) != 1:
-            raise Abort(f"--necro-template {tmpl_arg!r} matched {len(cand)} heroes")
+            raise Abort(f"template {template_arg!r} matched {len(cand)} heroes")
         tr, th = cand[0]
     else:
-        pool = [x for x in hinfo if x[1]["hardcore"] is not True and not x[1]["season_created"]] or \
-               [x for x in hinfo if x[1]["hardcore"] is not True] or hinfo
+        alive = [x for x in hinfo if not (x[1]["player_flags"] or 0) & PF_FALLEN]
+        if hardcore:   # prefer a living non-seasonal hardcore hero (same game mode), then non-seasonal softcore
+            pool = [x for x in alive if is_hc(x[1]) and not x[1]["season_created"]] or \
+                   [x for x in alive if not x[1]["season_created"]] or alive or hinfo
+        else:
+            pool = [x for x in alive if not is_hc(x[1]) and not x[1]["season_created"]] or \
+                   [x for x in alive if not is_hc(x[1])] or alive or hinfo
         tr, th = max(pool, key=lambda x: x[1]["level"])
-    log(f"NECRO: template hero {th['name']!r} {th['class']} id {hx(th['id'])} (flags {th['player_flags']}, "
+    log(f"{tag}: template hero {th['name']!r} {th['class']} id {hx(th['id'])} (flags {th['player_flags']}, "
         f"hardcore={th['hardcore']}, season_created={th['season_created']})")
-    if len(hinfo) >= 12:
-        raise Abort(f"{len(hinfo)} heroes already exist; console hero slots may be full")
+    if hardcore and th["season_created"]:
+        log_notes.append(f"{tag}: template is seasonal (season {th['season_created']}); the new hero's season_created "
+                         "is set to 0 so it lands in non-seasonal Hardcore")
+    if hardcore and not is_hc(th):
+        log_notes.append(f"{tag}: template is a softcore hero; quests/progress are copied from it, hardcore flags set")
+    if len(hinfo) + len(reserved) >= 12:
+        raise Abort(f"{len(hinfo) + len(reserved)} heroes already exist; console hero slots may be full")
     # registry check: hero ids must not be listed anywhere except the account's last-played hero
     for r in rows:
         if r["kind"] == "hero" or not r["data"]:
@@ -1388,15 +1547,14 @@ def plan_necro(root, manifest, rows, accs, heroes, args, log_notes):
             raise Abort(f"hero ids {found} are referenced inside {r['container']}/{r['atom_name']} ({r['kind']}); "
                         "there may be a hero list this script does not understand, so creating a hero is unsafe")
     hi = th["id"][0]
-    used = {h["id"] for _, h in hinfo}
-    new_id = (hi, max(h["id"][1] for _, h in hinfo) + 1)
+    used = {h["id"] for _, h in hinfo} | set(reserved)
+    new_id = (hi, max(i[1] for i in used) + 1)
     while new_id in used:
         new_id = (hi, new_id[1] + 1)
-    gender = True if args.get("necro_female") else (False if args.get("necro_male") else None)
     if gender is not None:
         log_notes.append("gender bit 0x2 of player_flags is set/cleared (Mooege ToonFlags; not verified on console)")
-    new_top = make_necro(tr["top"], new_id=new_id, name=args.get("necro_name") or "Glizzy", level=args["level"],
-                         gender_bit=gender)
+    new_top = make_hero(tr["top"], cls=cls, new_id=new_id, name=name, level=level, gender_bit=gender,
+                        hardcore=hardcore)
     plain = pb_ser(new_top)
     data = d3_encode(plain) if tr["obf"] else plain
     # where does it go?
@@ -1426,9 +1584,9 @@ def plan_necro(root, manifest, rows, accs, heroes, args, log_notes):
         blob["atoms"].append({"atom_name": atom_name, "atom_id": "", "raw_relative_path": raw_rel.as_posix(),
                               "size_bytes": len(data), "sha256": "pending-local-save", "local_new_atom": True})
         atomic_write_json(root / "export_manifest.json", manifest)
-        log(f"NECRO staged as new atom {atom_name!r} in container {blob['file_name']!r} (naming {label}), "
+        log(f"{tag} staged as new atom {atom_name!r} in container {blob['file_name']!r} (naming {label}), "
             f"id {hx(new_id)}, {len(data)} bytes")
-        return {"key": (blob["file_name"], atom_name), "path": root / raw_rel, "new_atom": True, "new_container": False}
+        return {"key": (blob["file_name"], atom_name), "path": root / raw_rel, "new_atom": True, "new_container": False, "new_id": new_id}
     # each hero in its own container (same atom name) -> new container
     if len(hero_containers) == len(heroes) and len({r["atom_name"] for r in heroes}) == 1 and \
             all(len(r["blob"]["atoms"]) == 1 for r in heroes):
@@ -1456,8 +1614,8 @@ def plan_necro(root, manifest, rows, accs, heroes, args, log_notes):
                                   "atoms": [{"atom_name": atom_name, "atom_id": "", "raw_relative_path": raw_rel.as_posix(),
                                              "size_bytes": len(data), "sha256": "pending-local-save"}]})
         atomic_write_json(root / "export_manifest.json", manifest)
-        log(f"NECRO staged as new container {file_name!r} (naming {label}), id {hx(new_id)}, {len(data)} bytes")
-        return {"key": (file_name, atom_name), "path": root / raw_rel, "new_atom": True, "new_container": True}
+        log(f"{tag} staged as new container {file_name!r} (naming {label}), id {hx(new_id)}, {len(data)} bytes")
+        return {"key": (file_name, atom_name), "path": root / raw_rel, "new_atom": True, "new_container": True, "new_id": new_id}
     raise Abort("hero save layout not recognised (neither one shared container nor one container per hero); "
                 "hero creation looks unsafe")
 
@@ -1512,15 +1670,36 @@ def plan_and_stage(root: Path, args: dict):
         changes.append({"key": (r["container"], r["atom_name"]), "path": atom_read_path(root, r["blob"], r["atom"]),
                         "new_atom": False, "new_container": False})
 
-    # ---- optional new necromancer
+    # ---- new heroes (each one is a NEW atom/container next to the existing heroes; nothing is replaced)
+    new_heroes = []
     if args["add_necro"]:
-        res = plan_necro(root, manifest, rows, accs, heroes, args, notes)
+        res = plan_necro(root, manifest, rows, accs, heroes, args, notes, reserved={x["new_id"] for x in new_heroes})
         if res is None:
             log("NECRO: a Necromancer already exists; it is levelled like the others, none created")
         else:
-            changes.insert(0, res)
+            new_heroes.append(res)
             hero_classes.add("Necromancer")
-    elif "Necromancer" not in hero_classes:
+    if args.get("add_hero"):
+        cls, hc = args["add_hero"], args["hardcore"]
+        cls = cls if cls in CLASS_NAMES else HERO_CLASS_ARGS.get(str(cls).lower().replace("_", "").replace("-", ""))
+        if cls is None:
+            raise Abort(f"--add-hero: unknown class {args['add_hero']!r}")
+        mode = "hardcore" if hc else "softcore"
+        have = [h for h in (read_hero(r["top"]) for r in heroes)
+                if h["class"] == cls and is_hc(h) == hc and not h["season_created"]
+                and not (h["player_flags"] or 0) & PF_FALLEN]
+        if have:
+            log(f"ADD-HERO: a living non-seasonal {mode} {cls} already exists ({have[0]['name']!r}); it is levelled "
+                "like the others, none created")
+        else:
+            res = plan_new_hero(root, manifest, rows, heroes, notes, cls=cls, hardcore=hc, name=args["hero_name"],
+                                level=args["level"], template_arg=args.get("hero_template"), gender=None,
+                                reserved={x["new_id"] for x in new_heroes}, tag=f"ADD-HERO {mode} {cls}")
+            new_heroes.append(res)
+        hero_classes.add(cls)
+    for res in reversed(new_heroes):
+        changes.insert(0, res)
+    if not args["add_necro"] and "Necromancer" not in hero_classes:
         log("no Necromancer hero found; re-run with --add-necro to create one (needs Rise of the Necromancer, "
             "included in Eternal Collection)")
 
@@ -1528,10 +1707,23 @@ def plan_and_stage(root: Path, args: dict):
     classes = set(CLASS_NAMES) if args["classes"] == "all" else (hero_classes | {"Necromancer"})
     plan = [] if args["no_items"] else item_plan(classes, args["stats"], args["extra_sets"])
     rng = random.Random(args.get("seed"))
-    new_top, rep, placed = mod_account(acc_row["top"], gold=args["gold"], paragon=args["paragon"],
+    acc_top = acc_row["top"]
+    plan_for_pid = {}
+    if args.get("add_hero") and args["hardcore"]:
+        # hardcore: the Hardcore partition (1) gets gold / paragon / the OP sets of ALL classes in its stash
+        if args["partitions"] is not None and HC_PARTITION not in args["partitions"]:
+            log("note: --partitions leaves out 1 (Hardcore); the Hardcore stash/gold/paragon are not edited")
+        else:
+            acc_top, hn = ensure_hc_partition(acc_top)
+            for n in hn:
+                log("HARDCORE:", n)
+            if not args["no_items"]:
+                plan_for_pid[HC_PARTITION] = item_plan(set(CLASS_NAMES), args["stats"], args["extra_sets"])
+    new_top, rep, placed = mod_account(acc_top, gold=args["gold"], paragon=args["paragon"],
                                        max_mats=args["max_mats"], items_by_partition=plan, quality=args["quality"],
                                        unlock_stash=args["unlock_stash"], used_ids=used_ids, donors=donors,
-                                       partitions_sel=args["partitions"], rng=rng, force=args["force"])
+                                       partitions_sel=args["partitions"], rng=rng, force=args["force"],
+                                       plan_for_pid=plan_for_pid)
     for line in rep:
         log(line)
     for pid, lst in placed.items():
@@ -1549,7 +1741,15 @@ def plan_and_stage(root: Path, args: dict):
         data = d3_encode(plain) if acc_row["obf"] else plain
         back = read_account(pb_parse(d3_decode(data) if acc_row["obf"] else data))
         old = read_account(acc_row["top"])
-        for po, pn in zip(old["partitions"], back["partitions"]):
+        bid = {p["id"]: p for p in back["partitions"]}
+        if not {p["id"] for p in old["partitions"]} <= set(bid) or \
+                len(back["partitions"]) - len(old["partitions"]) not in (0, 1) or \
+                (len(back["partitions"]) != len(old["partitions"]) and HC_PARTITION in {p["id"] for p in old["partitions"]}):
+            raise Abort("account partitions changed unexpectedly (only a missing Hardcore partition may be added)")
+        for po in old["partitions"] + [p for p in back["partitions"] if p["id"] not in {q["id"] for q in old["partitions"]}]:
+            pn = bid[po["id"]]
+            if po is pn:
+                po = {"items": []}
             if [i["raw"] for i in pn["items"][:len(po["items"])]] != [i["raw"] for i in po["items"]]:
                 raise Abort("existing stash items changed (must never happen)")
             added = pn["items"][len(po["items"]):]
@@ -1577,9 +1777,40 @@ def plan_and_stage(root: Path, args: dict):
         log("item list written to", tsv)
     # account last
     changes.sort(key=lambda c: c["key"] == (acc_row["container"], acc_row["atom_name"]))
+    # hard rule: every existing hero is still there, in its own file, with its own id; new heroes only add
+    before = {read_hero(r["top"])["id"]: (r["container"], r["atom_name"]) for r in heroes}
+    _m2, rows2 = inventory(root)
+    if [r for r in rows2 if r["err"]]:
+        raise Abort("a staged file does not round-trip")
+    after_rows = [r for r in rows2 if r["kind"] == "hero"]
+    check_hero_set(before, [(read_hero(r["top"])["id"], (r["container"], r["atom_name"])) for r in after_rows],
+                   [x["new_id"] for x in new_heroes])
+    log(f"hero check OK: {len(before)} existing heroes kept (same ids, same files), {len(new_heroes)} new added")
     for n in notes:
         log("note:", n)
     return manifest, changes
+
+
+def check_hero_set(before: dict, after: list, new_ids: list):
+    """before {id: (container, atom)}; after [(id, (container, atom))]. The hero ids after must be exactly the ids
+    before plus the new ones, every existing hero still in its own file, and no new hero in an existing hero's file."""
+    ids_after = [i for i, _ in after]
+    if len(ids_after) != len(set(ids_after)):
+        raise Abort("two hero files share one hero id (an existing hero would be duplicated/replaced)")
+    if set(new_ids) & set(before) or len(set(new_ids)) != len(new_ids):
+        raise Abort("a new hero reuses an existing hero id")
+    if set(ids_after) != set(before) | set(new_ids):
+        missing = set(before) - set(ids_after)
+        raise Abort(f"hero set check failed: missing {sorted(hx(i) for i in missing)}, "
+                    f"unexpected {sorted(hx(i) for i in set(ids_after) - set(before) - set(new_ids))}")
+    loc = dict(after)
+    for i, where in before.items():
+        if loc[i] != where:
+            raise Abort(f"existing hero {hx(i)} moved from {where} to {loc[i]}")
+    used = set(before.values())
+    for i in new_ids:
+        if loc[i] in used:
+            raise Abort(f"new hero {hx(i)} would reuse the existing hero file {loc[i]}")
 
 
 def verify_changes(root: Path, changes):
@@ -1714,7 +1945,7 @@ def _fake_item(slot, square, gbid, iid, affixes=(), quality=QUALITY_LEGENDARY, s
     return fm(1, it)
 
 
-def _fake_account(hero_ids, last):
+def _fake_account(hero_ids, last, hc_partition=True, deprecated_hc=False):
     digest = [fv(1, 2), fm(2, [fv(1, last[0]), fv(2, last[1])]), fm(3, [fv(k, 0) for k in range(1, 9)] + [fv(9, 0)]),
               fv(4, 7), fv(7, 30), fv(9, 100), fv(9, 0), fv(9, 12), F(12, 2, b"2.7.6")]
     def attrs(d):
@@ -1730,8 +1961,9 @@ def _fake_account(hero_ids, last):
                  fm(3, [_fake_item(544, s, 962426467, 20 + s, season=30) for s in range(0, 63, 7)]),
                  fv(8, 12), cur([(0, 5)])])
     weird = b"\x08\x96\x81\x80\x00"      # non-minimal varint inside an untouched field
-    top = [fv(1, 56), fm(2, digest), fm(3, [fm(2, [fs(1, -4000), fs(2, 1)])]), F(9, 2, b"\xff" * 20),
-           F(12, 1, b"\x01" * 8), p0, p1, p2, fm(21, [fv(1, 3), F(2, 2, weird)]),
+    top = [fv(1, 56), fm(2, digest), fm(3, [fm(2, [fs(1, -4000), fs(2, 1)])])] + \
+          ([fm(6, b"")] if deprecated_hc else []) + [F(9, 2, b"\xff" * 20),
+           F(12, 1, b"\x01" * 8), p0] + ([p1] if hc_partition else []) + [p2, fm(21, [fv(1, 3), F(2, 2, weird)]),
            fm(24, [F(2, 2, b"\x0f" * 40)]), fm(26, [fm(1, [fv(2, 777), fv(3, 0)])])]
     return pb_ser(top)
 
@@ -1755,13 +1987,14 @@ def _fake_hero(hid, name, cls, level, n_eq=3, n_inv=2, season=0):
     return pb_ser(top)
 
 
-def _write_fake_title(root: Path, layout: str, with_profile_registry=False, hero_count=3):
+def _write_fake_title(root: Path, layout: str, with_profile_registry=False, hero_count=3, hc_partition=True,
+                      deprecated_hc=False):
     from xsave_bridge.util import sha256_bytes
     if root.exists():
         shutil.rmtree(root)
     heroes = [((0x300000000, 0x1A0 + k), nm, cls, lv) for k, (nm, cls, lv) in
               enumerate([("Krieg", "Barbarian", 61), ("Zed", "Wizard", 70), ("Bolt", "DemonHunter", 12)][:hero_count])]
-    acc = d3_encode(_fake_account([h[0] for h in heroes], heroes[0][0]))
+    acc = d3_encode(_fake_account([h[0] for h in heroes], heroes[0][0], hc_partition, deprecated_hc))
     prof_plain = b"".join(fm(5, [fv(1, h[0][0]), fv(2, h[0][1])]).raw for h in heroes) if with_profile_registry else b"\x08\x01"
     files = {"account.dat": acc, "profile.dat": d3_encode(prof_plain), "prefs.dat": b"PREFS 1\n"}
     hero_files = {f"{h[0][1]:016X}.dat": d3_encode(_fake_hero(*h)) for h in heroes}
@@ -1898,6 +2131,104 @@ def run_selftest():
         # idempotent second run: nothing new except items
         m2, ch2 = plan_and_stage(root, _argsd(add_necro=True, no_items=True))
         assert ch2 == [], ch2
+    # --add-hero barbarian --hardcore (with --add-necro): both ADDED as new heroes, Hardcore partition created
+    full = item_plan(set(CLASS_NAMES))
+    for layout in ("shared", "percontainer"):
+        root = tmp / ("hc_" + layout)
+        _write_fake_title(root, layout, hc_partition=False)
+        m0, rows0 = inventory(root)
+        before = {read_hero(r["top"])["id"]: (r["container"], r["atom_name"]) for r in rows0 if r["kind"] == "hero"}
+        old_raw = {read_hero(r["top"])["id"]: r["top"] for r in rows0 if r["kind"] == "hero"}
+        old_acc_top = next(r for r in rows0 if r["kind"] == "account")["top"]
+        manifest, changes = plan_and_stage(root, _argsd(add_necro=True, add_hero="Barbarian", hardcore=True,
+                                                        classes="all"))
+        verify_changes(root, changes)
+        assert sum(1 for c in changes if c["new_atom"]) == 2 and changes[-1]["key"][1] == "account.dat"
+        m1, rows1 = inventory(root)
+        hs = {read_hero(r["top"])["name"]: (r, read_hero(r["top"])) for r in rows1 if r["kind"] == "hero"}
+        assert set(hs) == {"Krieg", "Zed", "Bolt", "Glizzy", "GlizzyHC"}, set(hs)
+        after = {h["id"]: (r["container"], r["atom_name"]) for r, h in hs.values()}
+        assert set(after) == set(before) | {(0x300000000, 0x1A3), (0x300000000, 0x1A4)}
+        assert all(after[i] == w for i, w in before.items())          # existing heroes: same ids, same files
+        for i, t in old_raw.items():                                   # ... and only the level changed
+            nt = next(r["top"] for r, h in hs.values() if h["id"] == i)
+            diff_fields(t, nt, {2: {5: True}, 3: {2: True}})
+        r, hc = hs["GlizzyHC"]
+        assert hc["class"] == "Barbarian" and hc["level"] == 70 and hc["items"] == [] and hc["id"] == (0x300000000, 0x1A4)
+        assert hc["hardcore"] is True and hc["player_flags"] & PF_HARDCORE and not hc["player_flags"] & PF_FALLEN
+        assert not hc["season_created"] and hc["attrs"][ATTR_HERO_LEVEL] == 70
+        sd = get1(r["top"], 4).msg()
+        assert not getall(sd, 10) and not getall(sd, 7) and not getall(sd, 18)
+        _, nc = hs["Glizzy"]
+        assert nc["class"] == "Necromancer" and not is_hc(nc) and nc["id"] == (0x300000000, 0x1A3)
+        if layout == "shared":
+            assert (r["container"], r["atom_name"]) == ("autosave", "00000000000001A4.dat")
+        else:
+            assert (r["container"], r["atom_name"]) == ("hero_00000000000001A4", "data")
+        acc_row = next(x for x in rows1 if x["kind"] == "account")
+        acc = read_account(acc_row["top"])
+        p = {x["id"]: x for x in acc["partitions"]}
+        assert sorted(p) == [0, 1, 2] and [x["id"] for x in acc["partitions"]] == [0, 1, 2]
+        p1 = p[1]
+        assert p1["currencies"][0] == 2_000_000_000 and p1["alt_level"] == 10000 and p1["attrs"][ATTR_PARAGON] == 10000
+        assert acc["digest"]["alt_levels"] == [10000, 10000, 10000]
+        assert [i["gbid"] for i in p1["items"]] == [x[2] for x in full]                  # all 7 classes, all sets
+        assert all(i["hardcore"] and i["item_slot"] == STASH_SLOT and i["hireling_class"] == 0 and i["season"] == 0
+                   and i["flags"] == FLAGS["primal"] and i["affixes"] == x[3] for i, x in zip(p1["items"], full))
+        assert p1["stash_size"] % 70 == 0 and p1["stash_size"] <= 910
+        assert {x[0] for x in full} == set(CLASS_NAMES)
+        old_parts = {get1(f.msg(), 1).i(): f.msg() for f in getall(old_acc_top, 20)}
+        new_parts = {get1(f.msg(), 1).i(): f.msg() for f in getall(acc_row["top"], 20)}
+        for pid, op in old_parts.items():                                              # old partitions: allowed fields only
+            diff_fields(op, new_parts[pid], {2: {2: True}, 3: {1: "append"}, 8: True, 9: {1: {2: True}}})
+        for f_old in old_acc_top:
+            if f_old.num not in (2, 20, 26):
+                assert any(f_old.raw == f.raw for f in acc_row["top"]), f_old.num
+        try:
+            from d3_pbcheck import check
+            check(acc_row["plain"], [x["plain"] for x, _ in hs.values()])
+            results["hc_" + layout] = "protobuf_schema_check ok"
+        except ImportError:
+            results["hc_" + layout] = "ok"
+        m2, ch2 = plan_and_stage(root, _argsd(add_necro=True, add_hero="Barbarian", hardcore=True, no_items=True))
+        assert ch2 == [], ch2                          # second run: no second GlizzyHC, nothing else
+    # a softcore hero of the same class does not count; an existing hardcore Barbarian does (tested above: Krieg SC)
+    # unsafe: no Hardcore partition AND the old pre-partition hardcore fields -> stop, nothing written
+    root = tmp / "hc_unsafe"
+    _write_fake_title(root, "shared", hc_partition=False, deprecated_hc=True)
+    try:
+        plan_and_stage(root, _argsd(add_hero="Barbarian", hardcore=True))
+        raise AssertionError("unsafe Hardcore partition creation should have been refused")
+    except Abort as e:
+        assert "Hardcore partition looks unsafe" in str(e), e
+    # existing Hardcore partition: used as is (partition count unchanged)
+    root = tmp / "hc_exists"
+    _write_fake_title(root, "shared")
+    plan_and_stage(root, _argsd(add_hero="wizard", hardcore=True))
+    m, rows = inventory(root)
+    acc = read_account(next(x for x in rows if x["kind"] == "account")["top"])
+    assert [x["id"] for x in acc["partitions"]] == [0, 1, 2] and acc["partitions"][1]["currencies"][0] == 2_000_000_000
+    assert sum(1 for x in rows if x["kind"] == "hero" and read_hero(x["top"])["class"] == "Wizard") == 2
+    # hero-set check itself: a missing, moved or reused hero is refused
+    hb = {(1, 1): ("c", "a1"), (1, 2): ("c", "a2")}
+    for bad, new_ids in (([((1, 1), ("c", "a1"))], []),
+                         ([((1, 1), ("c", "a1")), ((1, 2), ("c", "aX"))], []),
+                         ([((1, 1), ("c", "a1")), ((1, 2), ("c", "a2")), ((1, 3), ("c", "a2"))], [(1, 3)]),
+                         ([((1, 1), ("c", "a1")), ((1, 2), ("c", "a2"))], [(1, 2)])):
+        try:
+            check_hero_set(hb, bad, new_ids)
+            raise AssertionError(f"hero set check missed {bad}")
+        except Abort:
+            pass
+    check_hero_set(hb, [((1, 1), ("c", "a1")), ((1, 2), ("c", "a2")), ((1, 3), ("c", "a3"))], [(1, 3)])
+    assert parse_args(["--add-hero", "berserker", "--hardcore"])["add_hero"] == "Barbarian"
+    assert parse_args(["--add-hero", "necromancer", "--hardcore"])["hero_name"] == "GlizzyHC"
+    for bad in (["--add-hero", "paladin", "--hardcore"], ["--add-hero", "monk"], ["--hardcore"]):
+        try:
+            parse_args(bad)
+            raise AssertionError(f"bad args accepted {bad}")
+        except SystemExit:
+            pass
     # --stats none keeps the old behaviour: affixes copied from the user's own copy of the same item
     root = tmp / "donor"
     _write_fake_title(root, "shared")
@@ -1967,7 +2298,10 @@ def parse_args(argv):
         "unlock_stash": "--no-unlock-stash" not in argv,
         "add_necro": "--add-necro" in argv, "necro_name": arg(argv, "--necro-name", "Glizzy"),
         "necro_template": arg(argv, "--necro-template"), "necro_female": "--necro-female" in argv,
-        "necro_male": "--necro-male" in argv, "title_id": arg(argv, "--title-id"), "force": "--force" in argv,
+        "necro_male": "--necro-male" in argv,
+        "add_hero": arg(argv, "--add-hero"), "hardcore": "--hardcore" in argv,
+        "hero_name": arg(argv, "--hero-name", "GlizzyHC"), "hero_template": arg(argv, "--hero-template"),
+        "title_id": arg(argv, "--title-id"), "force": "--force" in argv,
         "seed": int(arg(argv, "--seed")) if "--seed" in argv else None,
         "stats": arg(argv, "--stats", "op"), "extra_sets": int(arg(argv, "--extra-sets", "3")),
     }
@@ -1989,6 +2323,18 @@ def parse_args(argv):
         raise SystemExit("--classes must be all or present")
     if not re.fullmatch(r"[A-Za-z]{2,12}", a["necro_name"] or ""):
         raise SystemExit("--necro-name: 2-12 letters")
+    if a["add_hero"] is not None:
+        key = a["add_hero"].strip().lower().replace("_", "").replace("-", "").replace(" ", "")
+        cls = HERO_CLASS_ARGS.get(key)
+        if cls is None:
+            raise SystemExit("--add-hero CLASS: one of " + ", ".join(sorted(k for k in HERO_CLASS_ARGS if k != "berserker")))
+        a["add_hero"] = cls
+        if not a["hardcore"]:
+            raise SystemExit("--add-hero needs --hardcore (for a softcore Necromancer use --add-necro)")
+        if not re.fullmatch(r"[A-Za-z]{2,12}", a["hero_name"] or ""):
+            raise SystemExit("--hero-name: 2-12 letters")
+    elif a["hardcore"]:
+        raise SystemExit("--hardcore only goes with --add-hero CLASS")
     return a
 
 
