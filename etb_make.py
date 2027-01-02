@@ -7,25 +7,34 @@ Run from the VaultSaveStudio source folder (C:\\Users\\Glizzy\\vsssrc\\VaultSave
     python etb_make.py --dry           # build the new save + MAINSAVE edit locally, show the diff, no upload
     python etb_make.py                 # same, then upload
 
+APPROACH: REFERENCE-CLONE. The new save is a byte-level clone of one of the user's own story saves
+(the Nightmare one when there is one, e.g. MULTIPLAYER__Nightmare). Every property, the GVAS header,
+the save class, PlayerData and the trailer are kept exactly; only these are changed:
+  * LevelsCompleted: every entry's HasCompleted_* (and HasUnlockedHub_*) bool set to true; all entries
+    the save already records are kept, none are added.
+  * CurrentLevel: the latest ETBSaveManager main-route level that EXISTS in that save's own
+    LevelsCompleted key list (or --level KEY, which must be in that list).
+  * Difficulty: Nightmare (E_Difficulty::NewEnumerator2).
+  * FoundFirstKey: true, only when it is a plain BoolProperty. KeysFound / LaddersFound are printed
+    and left as they are (their meaning is not known well enough to change safely).
+
 Options:
-    --name BASE        slot base name, no underscores (default GlizzyNightmareFinal)
-    --display TEXT     in-game display name written to MAINSAVE (default "Glizzy Nightmare Final")
-    --level KEY        level key (default TunnelLevel = "Level 55.1", last entry of ETBSaveManager's main route)
-    --difficulty D     Easy|Normal|Hard|Nightmare (default Nightmare)
+    --name BASE        slot name part, no underscores (default Glizzy -> MULTIPLAYER_Glizzy_Nightmare)
+    --display TEXT     display name, only written if MAINSAVE already has a SaveDisplayNamesLookup
+    --level KEY        override CurrentLevel (must be a key in the reference save's LevelsCompleted)
+    --difficulty D     Easy|Normal|Hard|Nightmare (default Nightmare; also the slot suffix)
+    --ref CONTAINER    pick the reference story-save container explicitly
     --title-id ID      pick the ETB title explicitly if the name search is ambiguous
     --local DIR        skip Xbox login/download; work on an already-downloaded VSS title folder (never uploads)
     --force            continue past the "structure looks unusual" checks (still never overwrites a save)
-    --selftest         offline checks of the GVAS writer/reader (no Xbox, no files touched)
+    --selftest         offline checks (no Xbox, no files touched)
 
-Save logic is a Python port of ETBSaveManager (src-tauri/src/new_save.rs, save_shared.rs, common.rs,
-display_name.rs) + its public/BasicArchive.json template. Existing saves are never deleted or rewritten;
-the only existing container that changes is MAINSAVE, where the new slot is added to SingleplayerSaves
-(front of the list, like ETBSaveManager) and to SaveDisplayNamesLookup. Every other MAINSAVE property is
-copied byte-for-byte.
+Existing saves are never deleted or rewritten; the only existing container that changes is MAINSAVE,
+where the new slot is put at the front of SingleplayerSaves. Every other MAINSAVE property is kept
+byte-for-byte (checked), and no SaveDisplayNamesLookup is created when MAINSAVE has none.
 """
 from __future__ import annotations
 
-import io
 import json
 import re
 import shutil
@@ -436,7 +445,8 @@ def P_str_map(name, pairs):
 
 
 # ----------------------------------------------------------------------------------------------
-# ETB save building (port of new_save.rs create_new_save)
+# Template builder (port of new_save.rs create_new_save). NOT used for the upload any more
+# (the upload clones the user's own save); kept for test fixtures and comparison.
 # ----------------------------------------------------------------------------------------------
 
 def levels_to_generate(level: str):
@@ -494,27 +504,286 @@ def build_story_save(level: str, difficulty: str, *, header: bytes | None = None
     return gv.to_bytes()
 
 
+
+
+# ----------------------------------------------------------------------------------------------
+# Reference-clone (the approach used for the real upload)
+# ----------------------------------------------------------------------------------------------
+
+MAIN_ROUTE_KEYS = [k for _, k in ALL_LEVELS]
+LEVEL_DISPLAY = {k: d for d, k in ALL_LEVELS}
+HAS_COMPLETED_PREFIX = "HasCompleted_"
+HAS_UNLOCKED_HUB_PREFIX = "HasUnlockedHub_"
+LEVEL_NAME_PREFIX = "LevelName_"
+# <KIND>_<Name>_<Difficulty>; Name may be empty (the real account has MULTIPLAYER__Nightmare)
+SLOT_RE = re.compile(r"^([A-Za-z]+)_(.*)_([A-Za-z]+)$")
+# top-level story-save props the clone may change; everything else must stay byte-identical
+CLONE_MUTABLE = {"LevelsCompleted", "CurrentLevel", "Difficulty", "FoundFirstKey"}
+
+
+def field(elem: list[Prop], prefix: str) -> Prop | None:
+    """Struct member by name prefix (member names carry a per-build _N_GUID suffix)."""
+    return next((q for q in elem if q.name == prefix.rstrip("_") or q.name.startswith(prefix)), None)
+
+
+def split_struct_array(p: Prop):
+    """-> (header dict that rebuilds the inner tag exactly, [list[Prop] per element])."""
+    if p.type != "ArrayProperty" or p.meta.get("inner") != "StructProperty":
+        raise GvasError(f"{p.name} is not a struct array ({p.type}/{p.meta.get('inner')})")
+    r = Reader(p.raw)
+    n = r.i32()
+    h0 = r.p
+    r.fstr()
+    ptype = r.fstr()
+    size_pos = r.p
+    size = r.i32()
+    r.i32()
+    if ptype != "StructProperty":
+        raise GvasError(f"{p.name}: inner tag type {ptype}")
+    sname = r.fstr()
+    sguid = r.take(16)
+    if r.u8():
+        r.take(16)
+    hdr = dict(pre=p.raw[h0:size_pos], post=p.raw[size_pos + 4:r.p], struct=sname, guid=sguid)
+    body_start = r.p
+    elems = [read_props(r) for _ in range(n)]
+    if r.p != len(p.raw):
+        raise GvasError(f"{p.name}: trailing bytes")
+    if size != len(p.raw) - body_start:
+        raise GvasError(f"{p.name}: inner size {size} != body {len(p.raw) - body_start}")
+    return hdr, elems
+
+
+def join_struct_array(p: Prop, hdr: dict, elems) -> Prop:
+    body = b"".join(write_props(e) for e in elems)
+    raw = struct.pack("<i", len(elems)) + hdr["pre"] + struct.pack("<i", len(body)) + hdr["post"] + body
+    return Prop(p.name, p.type, p.index, p.tag_extra, p.guid, raw, dict(p.meta))
+
+
+def with_bool(p: Prop, v: bool) -> Prop:
+    return Prop(p.name, p.type, p.index, bytes([1 if v else 0]), p.guid, b"", {**p.meta, "bool": bool(v)})
+
+
+def describe_prop(p: Prop) -> str:
+    """Short human description of a top-level property (for --list and the dry-run report)."""
+    try:
+        t = p.type
+        if t == "BoolProperty":
+            return f"Bool {p.meta.get('bool')}"
+        if t == "IntProperty" and len(p.raw) == 4:
+            return f"Int {struct.unpack('<i', p.raw)[0]}"
+        if t == "FloatProperty" and len(p.raw) == 4:
+            return f"Float {struct.unpack('<f', p.raw)[0]:g}"
+        if t in ("StrProperty", "NameProperty"):
+            return f"{t[:-8]} {dec_str(p)!r}"
+        if t in ("ByteProperty", "EnumProperty"):
+            return f"{t[:-8]}<{p.meta.get('enum')}> {dec_byte(p)!r}"
+        if t in ("ArrayProperty", "SetProperty"):
+            inner = p.meta.get("inner")
+            r = Reader(p.raw)
+            if t == "SetProperty":
+                r.i32()
+            n = r.i32()
+            s = f"{t[:-8]}<{inner}> x{n}"
+            if inner in ("StrProperty", "NameProperty") and n <= 40:
+                s += " " + repr([r.fstr() for _ in range(n)])
+            elif inner == "IntProperty" and n <= 40:
+                s += " " + repr([r.i32() for _ in range(n)])
+            elif inner == "BoolProperty" and n <= 60:
+                s += " " + repr([bool(r.u8()) for _ in range(n)])
+            elif inner == "StructProperty" and t == "ArrayProperty":
+                hdr, elems = split_struct_array(p)
+                s += f" struct={hdr['struct']} fields={[q.name for q in elems[0]] if elems else []}"
+            return s
+        if t == "MapProperty":
+            r = Reader(p.raw)
+            r.i32()
+            return f"Map<{p.meta.get('key')},{p.meta.get('value')}> x{r.i32()} ({len(p.raw)}B)"
+        if t == "StructProperty":
+            return f"Struct<{p.meta.get('struct')}> ({len(p.raw)}B)"
+        return f"{t} ({len(p.raw)}B)"
+    except Exception as e:  # noqa: BLE001
+        return f"{p.type} ({len(p.raw)}B, undecoded: {e})"
+
+
+def level_keys(gv: Gvas) -> list[str]:
+    p = gv.get("LevelsCompleted")
+    if not p:
+        return []
+    _, elems = split_struct_array(p)
+    out = []
+    for e in elems:
+        q = field(e, LEVEL_NAME_PREFIX)
+        if q is None or q.type not in ("NameProperty", "StrProperty"):
+            raise GvasError("a LevelsCompleted entry has no LevelName_* Name/Str field")
+        out.append(dec_str(q))
+    return out
+
+
+def choose_final_level(keys: list[str]) -> str | None:
+    """Latest ETBSaveManager main-route level that exists in this save's own key list."""
+    present = [k for k in MAIN_ROUTE_KEYS if k in keys]
+    return present[-1] if present else None
+
+
+def clone_story(ref: Gvas, *, difficulty: str = "Nightmare", level: str | None = None, verbose=True):
+    """Clone a real story save and make it a finished Nightmare save. -> (bytes, report dict)."""
+    say = log if verbose else (lambda *a: None)
+    if difficulty not in ("Easy", "Normal", "Hard", "Nightmare"):
+        raise ValueError("difficulty must be Easy/Normal/Hard/Nightmare")
+    if not ref.get("LevelsCompleted"):
+        raise GvasError("reference save has no LevelsCompleted")
+    rep = {"notes": []}
+    props = list(ref.props)
+
+    def put(name, newp):
+        i = next(i for i, q in enumerate(props) if q.name == name and q.index == 0)
+        props[i] = newp
+
+    # ---- LevelsCompleted: everything completed ----
+    lp = ref.get("LevelsCompleted")
+    hdr, elems = split_struct_array(lp)
+    if join_struct_array(lp, hdr, elems).raw != lp.raw:
+        raise GvasError("LevelsCompleted does not re-encode byte-identically")
+    keys = level_keys(ref)
+    tmpl = {}
+    for pref in (HAS_COMPLETED_PREFIX, HAS_UNLOCKED_HUB_PREFIX):
+        for e in elems:
+            q = field(e, pref)
+            if q is not None:
+                if q.type != "BoolProperty":
+                    raise GvasError(f"{q.name} is {q.type}, expected BoolProperty")
+                tmpl[pref] = (q, e.index(q))
+                break
+    if HAS_COMPLETED_PREFIX not in tmpl:
+        raise GvasError("no HasCompleted_* field in any LevelsCompleted entry; cannot mark levels completed")
+    new_elems, inserted = [], 0
+    for e in elems:
+        e = list(e)
+        for pref, (tq, tpos) in tmpl.items():
+            q = field(e, pref)
+            if q is None:  # UE may omit a member equal to its default (false) -> add it
+                e.insert(min(tpos, len(e)), with_bool(tq, True))
+                inserted += 1
+            else:
+                e[e.index(q)] = with_bool(q, True)
+        new_elems.append(e)
+    put("LevelsCompleted", join_struct_array(lp, hdr, new_elems))
+    rep["levels_struct"] = hdr["struct"]
+    rep["level_fields"] = [q.name for q in elems[0]] if elems else []
+    rep["level_keys"] = keys
+    rep["completed_fields_set"] = [tmpl[p][0].name for p in tmpl]
+    if inserted:
+        rep["notes"].append(f"{inserted} missing HasCompleted/HasUnlockedHub member(s) added (value true)")
+
+    # ---- CurrentLevel ----
+    main_present = [k for k in MAIN_ROUTE_KEYS if k in keys]
+    not_main = [k for k in keys if k not in MAIN_ROUTE_KEYS]
+    main_missing = [k for k in MAIN_ROUTE_KEYS if k not in keys]
+    auto = choose_final_level(keys)
+    if level is None:
+        if auto is None:
+            raise GvasError("none of the save's LevelsCompleted keys are on ETBSaveManager's main route")
+        level = auto
+    elif level not in keys:
+        raise GvasError(f"--level {level!r} is not in this save's LevelsCompleted keys {keys}")
+    rep.update(level=level, level_auto=auto, main_route_present=main_present,
+               keys_not_on_main_route=not_main, main_route_missing=main_missing)
+    processed = "Pipes" if level in ("Pipes1", "Pipes2") else level  # creation.ts processedLevel
+    cl = ref.get("CurrentLevel")
+    if cl is not None:
+        if cl.type not in ("NameProperty", "StrProperty"):
+            raise GvasError(f"CurrentLevel is {cl.type}")
+        put("CurrentLevel", Prop(cl.name, cl.type, cl.index, cl.tag_extra, cl.guid, w_fstr(processed), dict(cl.meta)))
+    else:
+        props.append(P_name("CurrentLevel", processed))
+        rep["notes"].append("reference had no CurrentLevel; added one")
+    rep["current_level_value"] = processed
+
+    # ---- Difficulty ----
+    dp = ref.get("Difficulty")
+    if difficulty == "Normal":
+        if dp is not None:
+            props = [q for q in props if not (q.name == "Difficulty" and q.index == 0)]
+    else:
+        label = DIFFICULTY_LABELS[difficulty]
+        if dp is None:
+            props.append(P_enum_byte("Difficulty", "E_Difficulty", label))
+            rep["notes"].append("reference had no Difficulty; added E_Difficulty byte")
+        else:
+            if dp.type not in ("ByteProperty", "EnumProperty") or dp.meta.get("enum", "None") == "None":
+                raise GvasError(f"Difficulty has unexpected shape {dp.type}/{dp.meta}")
+            if dec_byte(dp) != label:
+                put("Difficulty", Prop(dp.name, dp.type, dp.index, dp.tag_extra, dp.guid, w_fstr(label), dict(dp.meta)))
+
+    # ---- keys / ladders ----
+    fk = ref.get("FoundFirstKey")
+    if fk is not None:
+        if fk.type == "BoolProperty":
+            put("FoundFirstKey", with_bool(fk, True))
+        else:
+            rep["notes"].append(f"FoundFirstKey is {fk.type}; left unchanged")
+    for n in ("KeysFound", "LaddersFound"):
+        q = ref.get(n)
+        if q is not None:
+            rep["notes"].append(f"{n} left unchanged: {describe_prop(q)}")
+
+    new = Gvas(ref.header, ref.save_type, props, ref.trailer, ref.info)
+    data = new.to_bytes()
+
+    # ---- verification ----
+    chk = Gvas.parse(data)
+    if chk.to_bytes() != data or chk.header != ref.header or chk.trailer != ref.trailer or chk.save_type != ref.save_type:
+        raise GvasError("clone failed header/trailer/round-trip check")
+    refmap = {(q.name, q.index): q.to_bytes() for q in ref.props}
+    newmap = {(q.name, q.index): q.to_bytes() for q in chk.props}
+    changed = sorted(k[0] for k in newmap if k in refmap and refmap[k] != newmap[k])
+    added = sorted(k[0] for k in newmap if k not in refmap)
+    removed = sorted(k[0] for k in refmap if k not in newmap)
+    if set(changed + added + removed) - CLONE_MUTABLE:
+        raise GvasError(f"clone touched unexpected properties: changed={changed} added={added} removed={removed}")
+    if [q.name for q in chk.props if (q.name, q.index) in refmap] != [q.name for q in ref.props if (q.name, q.index) in newmap]:
+        raise GvasError("clone changed property order")
+    if "PlayerData" in refmap and newmap.get(("PlayerData", 0)) != refmap[("PlayerData", 0)]:
+        raise GvasError("PlayerData changed")
+    s = summarize_story(chk)
+    if s["current_level"] != processed or s["difficulty"] != difficulty:
+        raise GvasError(f"self-check failed: {s}")
+    if s.get("levels_recorded") != len(keys) or s.get("levels_completed") != len(keys):
+        raise GvasError(f"self-check failed: levels {s.get('levels_completed')}/{s.get('levels_recorded')} of {len(keys)}")
+    if level_keys(chk) != keys:
+        raise GvasError("level key list changed")
+    rep.update(changed=changed, added=added, removed=removed, summary=s)
+    say(f"reference LevelsCompleted keys ({len(keys)}, in save order): {keys}")
+    say(f"  on ETBSaveManager main route: {main_present}")
+    say(f"  not on main route: {not_main}")
+    say(f"  main-route levels this save does not know: {main_missing}")
+    say(f"CurrentLevel choice: {level!r} ({LEVEL_DISPLAY.get(level, '?')})"
+        + ("" if level == auto else f" [--level override; automatic choice was {auto!r}]"))
+    return data, rep
+
+
 def summarize_story(gv: Gvas, slot_name: str = "") -> dict:
     out = {"save_type": gv.save_type}
     p = gv.get("CurrentLevel")
     out["current_level"] = dec_str(p) if p else "Level0 (no CurrentLevel)"
     p = gv.get("Difficulty")
     out["difficulty"] = LABEL_TO_DIFFICULTY.get(dec_byte(p), str(dec_byte(p))) if p else "Normal (no Difficulty)"
-    m = re.match(r"^[A-Za-z]+_(.+)_([A-Za-z]+)$", slot_name.split("/")[-1])
+    m = SLOT_RE.match(slot_name.split("/")[-1]) if slot_name else None
     if m:
-        out["name_from_slot"], out["difficulty_from_slot"] = m.group(1), m.group(2)
-    for b in ("HasCompletedMainEnding", "IsMEGUnlocked"):
+        out["name_from_slot"], out["difficulty_from_slot"] = m.group(2), m.group(3)
+    for b in ("HasCompletedMainEnding", "IsMEGUnlocked", "FoundFirstKey"):
         q = gv.get(b)
-        if q:
+        if q and q.type == "BoolProperty":
             out[b] = q.meta.get("bool")
     p = gv.get("LevelsCompleted")
     if p:
         try:
-            inner, elems = dec_struct_array(p)
+            hdr, elems = split_struct_array(p)
             out["levels_recorded"] = len(elems)
             out["levels_completed"] = sum(1 for e in elems for q in e
-                                          if q.name == HAS_COMPLETED_FIELD and q.meta.get("bool"))
-            out["levels_struct"] = inner["struct"]
+                                          if q.name.startswith(HAS_COMPLETED_PREFIX) and q.meta.get("bool"))
+            out["levels_struct"] = hdr["struct"]
         except GvasError as e:
             out["levels_error"] = str(e)
     p = gv.get("PlayerData")
@@ -533,9 +802,20 @@ def is_mainsave(gv: Gvas, container: str) -> bool:
     return SINGLEPLAYER_SAVES_KEY in gv.names() or container.split("/")[-1].upper() == "MAINSAVE"
 
 
-def register_in_mainsave(ms: Gvas, slot: str, display: str) -> Gvas:
-    """common.rs add_save_to_mainsave: SingleplayerSaves upsert at front + display-name insert-if-missing.
-    Returns a new Gvas; every other property keeps its exact bytes."""
+def story_difficulty(gv: Gvas) -> str:
+    p = gv.get("Difficulty")
+    if p is None:
+        return "Normal"
+    try:
+        return LABEL_TO_DIFFICULTY.get(dec_byte(p), str(dec_byte(p)))
+    except Exception:  # noqa: BLE001
+        return "?"
+
+
+def register_in_mainsave(ms: Gvas, slot: str, display: str | None) -> Gvas:
+    """common.rs add_save_to_mainsave: SingleplayerSaves upsert at front. A display name is added only when
+    MAINSAVE already has a SaveDisplayNamesLookup (the real Xbox MAINSAVE has none). Every other property
+    keeps its exact bytes."""
     props = list(ms.props)
     idx = next((i for i, p in enumerate(props) if p.name == SINGLEPLAYER_SAVES_KEY and p.index == 0), None)
     if idx is None:
@@ -545,11 +825,10 @@ def register_in_mainsave(ms: Gvas, slot: str, display: str) -> Gvas:
         names = [s for s in dec_str_array(old) if s != slot]
         new = P_str_array(SINGLEPLAYER_SAVES_KEY, [slot] + names, inner=old.meta["inner"])
         new.guid = old.guid
+        new.index = old.index
         props[idx] = new
     idx = next((i for i, p in enumerate(props) if p.name == DISPLAY_NAMES_KEY and p.index == 0), None)
-    if idx is None:
-        props.append(P_str_map(DISPLAY_NAMES_KEY, [(slot, display)]))
-    else:
+    if idx is not None and display:
         old = props[idx]
         pairs = dec_str_map(old)
         if not any(k == slot for k, _ in pairs):
@@ -597,6 +876,8 @@ def inventory(root: Path):
     return manifest, rows
 
 
+
+
 def print_inventory(manifest, rows):
     log(f"title: {manifest.get('title_name')} id={manifest.get('title_id')} scid={manifest.get('scid')}")
     log(f"{len(manifest.get('blobs') or [])} container(s):")
@@ -615,23 +896,56 @@ def print_inventory(manifest, rows):
             continue
         if is_mainsave(gv, row["container"]):
             log(f"  [{tag}] MAINSAVE type={gv.save_type} engine={gv.info['engine']} props={gv.names()}")
-            p = gv.get(SINGLEPLAYER_SAVES_KEY)
-            if p:
-                log(f"      SingleplayerSaves = {dec_str_array(p)}")
-            p = gv.get(DISPLAY_NAMES_KEY)
-            if p:
-                try:
-                    log(f"      SaveDisplayNamesLookup = {dec_str_map(p)}")
-                except GvasError as e:
-                    log(f"      SaveDisplayNamesLookup: {e}")
+            for p in gv.props:
+                if p.name == SINGLEPLAYER_SAVES_KEY:
+                    log(f"      SingleplayerSaves = {dec_str_array(p)}")
+                elif p.name == DISPLAY_NAMES_KEY:
+                    try:
+                        log(f"      SaveDisplayNamesLookup = {dec_str_map(p)}")
+                    except GvasError as e:
+                        log(f"      SaveDisplayNamesLookup: {e}")
+                else:
+                    log(f"      {p.name}: {describe_prop(p)}")
         elif is_story_save(gv):
             log(f"  [{tag}] STORY SAVE {json.dumps(summarize_story(gv, row['container']))}")
+            for p in gv.props:
+                if p.name not in ("LevelsCompleted", "PlayerData"):
+                    log(f"      {p.name}: {describe_prop(p)}")
+            try:
+                log(f"      LevelsCompleted keys: {level_keys(gv)}")
+                lp = gv.get("LevelsCompleted")
+                if lp:
+                    _, el = split_struct_array(lp)
+                    if el:
+                        log(f"      LevelsCompleted entry fields: {[q.name for q in el[0]]}")
+            except GvasError as e:
+                log(f"      LevelsCompleted: {e}")
         else:
             log(f"  [{tag}] other GVAS type={gv.save_type} props={gv.names()}")
 
 
-def plan_and_stage(root: Path, *, base: str, display: str, level: str, difficulty: str, force: bool) -> list[str]:
-    """Validate the layout, build the new save, stage it as a local_new container and register it in
+def pick_reference(stories, registry, want: str | None):
+    """Prefer an explicit --ref; else a Nightmare story save (registry order first); else registry order."""
+    def cname(r):
+        return r["container"].split("/")[-1]
+    if want:
+        hit = [r for r in stories if cname(r).casefold() == want.casefold() or r["container"].casefold() == want.casefold()]
+        if not hit:
+            raise SystemExit(f"ABORT: --ref {want!r} is not a story-save container: {[cname(r) for r in stories]}")
+        return hit[0], "--ref"
+    order = sorted(stories, key=lambda r: registry.index(cname(r)) if cname(r) in registry else len(registry))
+    nm = [r for r in order if story_difficulty(r["gvas"]) == "Nightmare"]
+    if nm:
+        return nm[0], "Nightmare story save"
+    nm = [r for r in order if cname(r).lower().endswith("_nightmare")]
+    if nm:
+        return nm[0], "slot name ends _Nightmare"
+    return (order[0], "first registered story save (no Nightmare save found)") if order else (None, "")
+
+
+def plan_and_stage(root: Path, *, base: str, display: str, level: str | None, difficulty: str, force: bool,
+                   ref_name: str | None = None) -> list[str]:
+    """Validate the layout, clone the reference save, stage it as a local_new container and register it in
     MAINSAVE. Returns ordered change keys for upload (new save first, MAINSAVE last)."""
     from xsave_bridge.util import atomic_write_bytes, atomic_write_json, sanitize_segment
     from xsave_bridge.wgs.export import export_wgs_from_raw
@@ -642,7 +956,7 @@ def plan_and_stage(root: Path, *, base: str, display: str, level: str, difficult
     if bad:
         problems.append("some GVAS atoms did not parse/round-trip: " + ", ".join(r["container"] for r in bad))
     mains = [r for r in rows if r["gvas"] and is_mainsave(r["gvas"], r["container"])]
-    stories = [r for r in rows if r["gvas"] and is_story_save(r["gvas"])]
+    stories = [r for r in rows if r["gvas"] and not r["err"] and is_story_save(r["gvas"])]
     if len(mains) != 1:
         raise SystemExit(f"ABORT: expected exactly one MAINSAVE, found {len(mains)}: {[r['container'] for r in mains]}")
     main = mains[0]
@@ -652,73 +966,36 @@ def plan_and_stage(root: Path, *, base: str, display: str, level: str, difficult
     sp = ms.get(SINGLEPLAYER_SAVES_KEY)
     registry = dec_str_array(sp) if sp else []
     if not sp:
-        problems.append("MAINSAVE has no SingleplayerSaves list (ETBSaveManager would create it)")
-    if ms.get(DISPLAY_NAMES_KEY):
+        problems.append("MAINSAVE has no SingleplayerSaves list")
+    has_lookup = ms.get(DISPLAY_NAMES_KEY) is not None
+    if has_lookup:
         dec_str_map(ms.get(DISPLAY_NAMES_KEY))  # raises if shape is unexpected
-    if not stories:
-        problems.append("no existing story-save container found to copy naming/header conventions from")
-    multi = [r["container"] for r in stories if len(r["blob"]["atoms"]) != 1]
-    if multi:
-        problems.append(f"story containers with !=1 atom: {multi}")
-    # containers named in the registry should exist as containers
     conts = {r["container"].split("/")[-1].casefold() for r in rows}
     missing = [n for n in registry if n.casefold() not in conts]
     if missing:
-        problems.append(f"SingleplayerSaves names with no matching container (saves may live elsewhere): {missing}")
+        problems.append(f"SingleplayerSaves names with no matching container: {missing}")
 
-    # conventions from a reference story save (the one listed first in the registry, else any)
-    ref = None
-    for n in registry:
-        ref = next((r for r in stories if r["container"].split("/")[-1] == n), None)
-        if ref:
-            break
-    ref = ref or (stories[0] if stories else None)
-    if ref:
-        rc = ref["container"]
-        prefix_path = rc.rsplit("/", 1)[0] + "/" if "/" in rc else ""
-        m = re.match(r"^([A-Za-z]+)_.+_[A-Za-z]+$", rc.split("/")[-1])
-        kind = m.group(1) if m else "MULTIPLAYER"
-        if not m:
-            problems.append(f"reference container name {rc!r} is not PREFIX_NAME_DIFFICULTY")
-        suffix = ",savedgame" if ref["blob"]["file_name"].lower().endswith(",savedgame") else ""
-        atom_name = ref["atom"]["atom_name"]
-        ref_disp = ref["blob"].get("display_name")
-        disp_mode = "same" if ref_disp == rc.split("/")[-1] or ref_disp == rc else ("none" if ref_disp in (None, "") else "other")
-        rg = ref["gvas"]
-        header, save_type, trailer = rg.header, rg.save_type, rg.trailer
-        if save_type != TEMPLATE_SAVE_TYPE:
-            problems.append(f"reference save class {save_type!r} != template {TEMPLATE_SAVE_TYPE!r}")
-        guids = {}
-        lp = rg.get("LevelsCompleted")
-        if lp:
-            try:
-                inner, elems = dec_struct_array(lp)
-                if inner["struct"] == "S_LevelStats" and inner["guid"] != NIL_GUID:
-                    guids["S_LevelStats"] = inner["guid"]
-                for e in elems[:1]:
-                    w = next((q for q in e if q.name == WORLD_FIELD), None)
-                    if w and w.meta.get("struct_guid") and w.meta["struct_guid"] != NIL_GUID:
-                        guids["S_WorldCommon"] = w.meta["struct_guid"]
-                    if w:
-                        wp = read_props(Reader(w.raw))
-                        it = next((q for q in wp if q.name == ITEMS_FIELD), None)
-                        if it:
-                            ii, _ = dec_struct_array(it)
-                            if ii["guid"] != NIL_GUID:
-                                guids["S_DroppedItem"] = ii["guid"]
-            except GvasError as e:
-                problems.append(f"could not read reference LevelsCompleted: {e}")
-        known_fields = {"PlayerData", "IsMEGUnlocked", "IsMEGPowerOn", "IsMEGSecurityUnlocked", "CurrentLevel",
-                        "HasCompletedMainEnding", "LevelsCompleted", "Difficulty", "UnlockedFun", "GrassroomsCheckpoint"}
-        extra_fields = [n for n in rg.names() if n not in known_fields]
-        if extra_fields:
-            log(f"note: reference save has fields the template lacks (left at game defaults): {extra_fields}")
-    else:
-        prefix_path, kind, suffix, atom_name, disp_mode = "", "MULTIPLAYER", ",savedgame", "Data", "same"
-        mb = main["blob"]
-        suffix = ",savedgame" if mb["file_name"].lower().endswith(",savedgame") else ""
-        atom_name = main["atom"]["atom_name"]
-        header, save_type, trailer, guids = ms.header, TEMPLATE_SAVE_TYPE, b"\0\0\0\0", {}
+    ref, why = pick_reference(stories, registry, ref_name)
+    if ref is None:
+        raise SystemExit("ABORT: no existing story save to clone. Nothing changed.")
+    rc = ref["container"]
+    rname = rc.split("/")[-1]
+    log(f"REFERENCE: {rname!r} ({why}), {len(ref['data'])} bytes, difficulty={story_difficulty(ref['gvas'])}")
+    if len(ref["blob"]["atoms"]) != 1:
+        problems.append(f"reference container {rname!r} has {len(ref['blob']['atoms'])} atoms (expected 1)")
+    m = SLOT_RE.match(rname)
+    if not m:
+        problems.append(f"reference container name {rname!r} is not KIND_<name>_DIFFICULTY")
+    kind = m.group(1) if m else "MULTIPLAYER"
+    if rname not in registry:
+        problems.append(f"reference {rname!r} is not listed in SingleplayerSaves")
+    prefix_path = rc.rsplit("/", 1)[0] + "/" if "/" in rc else ""
+    suffix = ",savedgame" if ref["blob"]["file_name"].lower().endswith(",savedgame") else ""
+    atom_name = ref["atom"]["atom_name"]
+    ref_disp = ref["blob"].get("display_name")
+    disp_mode = "same" if ref_disp in (rname, rc) else ("none" if ref_disp in (None, "") else "other")
+    if disp_mode == "other":
+        problems.append(f"reference container display name {ref_disp!r} differs from its name; new one will use its slot name")
 
     if problems:
         log("STRUCTURE CHECK found issues:")
@@ -731,27 +1008,39 @@ def plan_and_stage(root: Path, *, base: str, display: str, level: str, difficult
     slot = f"{kind}_{base}_{difficulty}"
     container = prefix_path + slot
     file_name = container + suffix
-    taken = {r["container"].casefold() for r in rows} | {n.casefold() for n in registry}
-    if container.casefold() in taken or slot.casefold() in taken:
+    taken = {r["container"].casefold() for r in rows} | {r["container"].split("/")[-1].casefold() for r in rows} \
+        | {n.casefold() for n in registry} | {str(b.get("file_name", "")).casefold() for b in manifest.get("blobs") or []}
+    if container.casefold() in taken or slot.casefold() in taken or file_name.casefold() in taken:
         raise SystemExit(f"ABORT: a save named {slot!r} already exists; choose another --name. Nothing changed.")
 
-    data = build_story_save(level, difficulty, header=header, save_type=save_type, trailer=trailer, guids=guids)
-    chk = Gvas.parse(data)
-    assert chk.to_bytes() == data
-    s = summarize_story(chk, slot)
-    log("NEW SAVE:", json.dumps({k: v for k, v in s.items() if k != "properties"}))
-    if s["current_level"] != level or s["difficulty"] != difficulty:
-        raise SystemExit("ABORT: self-check of the new save failed")
+    try:
+        data, rep = clone_story(ref["gvas"], difficulty=difficulty, level=level)
+    except GvasError as e:
+        raise SystemExit(f"ABORT: could not build the clone: {e}. Nothing changed.")
+    for n in rep["notes"]:
+        log("note:", n)
+    log(f"clone changed {rep['changed']} added {rep['added']} removed {rep['removed']}; "
+        f"all other properties (incl. PlayerData) byte-identical to {rname!r}")
+    log("NEW SAVE:", json.dumps({k: v for k, v in rep["summary"].items() if k != "properties"}))
 
     # register in MAINSAVE
-    new_ms = register_in_mainsave(ms, slot, display)
+    new_ms = register_in_mainsave(ms, slot, display if has_lookup else None)
     ms_bytes = new_ms.to_bytes()
     re_ms = Gvas.parse(ms_bytes)
-    changed = [a.name for a, b in zip(ms.props, re_ms.props) if a.to_bytes() != b.to_bytes()]
-    added = re_ms.names()[len(ms.props):]
-    if set(changed) - {SINGLEPLAYER_SAVES_KEY, DISPLAY_NAMES_KEY} or ms.header != re_ms.header or ms.trailer != re_ms.trailer:
-        raise SystemExit(f"ABORT: MAINSAVE edit touched unexpected data: {changed}")
-    log(f"MAINSAVE: changed {changed} added {added}; SingleplayerSaves now {dec_str_array(re_ms.get(SINGLEPLAYER_SAVES_KEY))}")
+    old_by = {(p.name, p.index): p.to_bytes() for p in ms.props}
+    new_by = {(p.name, p.index): p.to_bytes() for p in re_ms.props}
+    changed = [k[0] for k in new_by if k in old_by and old_by[k] != new_by[k]]
+    added = [k[0] for k in new_by if k not in old_by]
+    removed = [k[0] for k in old_by if k not in new_by]
+    allowed_changed = {SINGLEPLAYER_SAVES_KEY} | ({DISPLAY_NAMES_KEY} if has_lookup else set())
+    allowed_added = set() if sp else {SINGLEPLAYER_SAVES_KEY}
+    if (set(changed) - allowed_changed or set(added) - allowed_added or removed
+            or ms.header != re_ms.header or ms.trailer != re_ms.trailer or ms.save_type != re_ms.save_type):
+        raise SystemExit(f"ABORT: MAINSAVE edit touched unexpected data: changed={changed} added={added} removed={removed}")
+    if dec_str_array(re_ms.get(SINGLEPLAYER_SAVES_KEY)) != [slot] + [n for n in registry if n != slot]:
+        raise SystemExit("ABORT: SingleplayerSaves self-check failed")
+    log(f"MAINSAVE: changed {changed} added {added}; SingleplayerSaves now {dec_str_array(re_ms.get(SINGLEPLAYER_SAVES_KEY))}"
+        + ("" if has_lookup else " (no SaveDisplayNamesLookup in MAINSAVE; none added)"))
 
     # stage new container (same layout as VSS add_save / oak_slots.stage)
     safe = sanitize_segment(container.replace("/", "_").replace("\\", "_"), fallback="blob")
@@ -761,8 +1050,7 @@ def plan_and_stage(root: Path, *, base: str, display: str, level: str, difficult
     for rel in (raw_rel, recon_rel):
         if (root / rel).exists():
             raise SystemExit(f"ABORT: {rel} already exists in the download folder")
-    display_name = {"same": slot, "none": None}.get(disp_mode, slot)
-    # write MAINSAVE edits (reconstructed + raw, as VSS _write_blob does)
+    display_name = None if disp_mode == "none" else slot
     main_recon = atom_path(root, main["blob"], main["atom"])
     main_raw = root / main["atom"]["raw_relative_path"]
     atomic_write_bytes(root / raw_rel, data)
@@ -796,35 +1084,115 @@ def verify_changes(root: Path, expected_keys: list[str]) -> dict:
     return {c["id"]: Path(c["path"]) for c in prev["changes"]}
 
 
+
+
 # ----------------------------------------------------------------------------------------------
-# Self test
+# Self test (fake data shaped like the real Xbox account, 2027-01-01 --list output)
 # ----------------------------------------------------------------------------------------------
 
+# 38 keys, not in route order, including keys that are not on ETBSaveManager's route and without the
+# 7 newest route levels (Zone2_Modified .. TunnelLevel), like an older game build.
+FAKE_REAL_KEYS = ([k for _, k in ALL_LEVELS[:18]][::-1] + ["Grassrooms", "Level974"]
+                  + [k for _, k in ALL_LEVELS[18:36]])
+FAKE_FIELD_SUFFIX = "_99_ABCDEF0123456789ABCDEF0123456789"  # Xbox build may use different member GUIDs
+
+
+def fake_real_story(difficulty: str | None, current: str, completed=2, omit_false=False, player=b"P" * 200) -> bytes:
+    assert len(FAKE_REAL_KEYS) == 38
+    hc, hub = "HasCompleted" + FAKE_FIELD_SUFFIX, "HasUnlockedHub" + FAKE_FIELD_SUFFIX
+    elems = []
+    for i, k in enumerate(FAKE_REAL_KEYS):
+        done = i < completed
+        world = P_struct(WORLD_FIELD, "S_WorldCommon", guid_bytes(GUID_S_WORLDCOMMON), [
+            P_struct_array(ITEMS_FIELD, "S_DroppedItem", guid_bytes(GUID_S_DROPPEDITEM), []),
+            P_float(SANITY_LEVEL_FIELD, 87.5)])
+        e = [P_str(DISPLAY_NAME_FIELD, LEVEL_DISPLAY.get(k, k))]
+        if done or not omit_false:
+            e += [P_bool(hc, done), P_bool(hub, done)]
+        e += [P_name(LEVEL_NAME_FIELD, k), P_float(TIME_FIELD, 12.5 * i), world]
+        elems.append(e)
+    props = [P_struct_array("LevelsCompleted", "S_LevelStats", guid_bytes(GUID_S_LEVELSTATS), elems),
+             P_str_array("LaddersFound", ["Ladder_A", "Ladder_B"], inner="NameProperty")]
+    if difficulty:
+        props.append(P_enum_byte("Difficulty", "E_Difficulty", DIFFICULTY_LABELS[difficulty]))
+    props.append(Prop("PlayerData", "MapProperty", tag_extra=w_fstr("StrProperty") + w_fstr("StructProperty"),
+                      raw=struct.pack("<ii", 0, 1) + w_fstr("2535409586666654_+_|0000") + player + w_fstr("None")))
+    props.append(P_bool("FoundFirstKey", False))
+    if difficulty:
+        props.append(Prop("KeysFound", "IntProperty", raw=struct.pack("<i", 1)))
+    props.append(P_name("CurrentLevel", current))
+    return Gvas(template_header_bytes(), TEMPLATE_SAVE_TYPE, props, b"\0\0\0\0", {}).to_bytes()
+
+
+def fake_real_mainsave(registry) -> bytes:
+    return Gvas(template_header_bytes(), "/Game/SaveSystem/Update/BP_MySaveGame.BP_MySaveGame_C", [
+        P_str_array(SINGLEPLAYER_SAVES_KEY, registry),
+        P_bool("HubUnlocked", True),
+        Prop("MissionData", "StructProperty", tag_extra=w_fstr("S_MissionData") + NIL_GUID,
+             raw=write_props([P_float("Progress_1_X", 0.25)]) + bytes(range(256)) * 200, meta={"struct": "S_MissionData"}),
+    ], b"\0\0\0\0", {}).to_bytes()
+
+
 def selftest():
-    # 1) build the literal BasicArchive.json content and read it back
-    tpl_props = [
-        Prop("PlayerData", "MapProperty", tag_extra=w_fstr("StrProperty") + w_fstr("StructProperty"),
-             raw=struct.pack("<ii", 0, 1) + w_fstr("76561198000000000_+_|0000000000000000") + write_props([
-                 P_float("Sanity_6_A5AFAB454F51CC63745A669BD7E629F6", 100.0),
-                 P_str_array("Inventory_12_EFA3897B4BF0E95A13FE30BACF8B1DB4", ["None"] * 12, inner="NameProperty")])),
-    ]
-    data = build_story_save(FINAL_MAIN_LEVEL, "Nightmare", player_prop=tpl_props[0])
+    # 1) reference-clone on a real-shaped Nightmare save
+    ref_bytes = fake_real_story("Nightmare", "MiddleFloor")
+    ref = Gvas.parse(ref_bytes)
+    assert ref.to_bytes() == ref_bytes
+    data, rep = clone_story(ref, verbose=False)
     g = Gvas.parse(data)
-    assert g.to_bytes() == data
     s = summarize_story(g)
-    assert s["current_level"] == "TunnelLevel" and s["difficulty"] == "Nightmare", s
-    assert s["levels_recorded"] == len(ALL_LEVELS) == s["levels_completed"], s
-    # 2) MAINSAVE registration keeps other bytes
-    ms = Gvas(template_header_bytes(), "/Game/SaveSystem/BP_MainSave.BP_MainSave_C",
-              [Prop("Opaque", "TextProperty", raw=b"\x01\x02\x03"),
-               P_str_array(SINGLEPLAYER_SAVES_KEY, ["MULTIPLAYER_A_Hard"]),
-               P_str_map(DISPLAY_NAMES_KEY, [("MULTIPLAYER_A_Hard", "A")])], b"\0\0\0\0", {})
-    ms2 = Gvas.parse(register_in_mainsave(Gvas.parse(ms.to_bytes()), "MULTIPLAYER_X_Nightmare", "X y").to_bytes())
-    assert dec_str_array(ms2.get(SINGLEPLAYER_SAVES_KEY)) == ["MULTIPLAYER_X_Nightmare", "MULTIPLAYER_A_Hard"]
-    assert dec_str_map(ms2.get(DISPLAY_NAMES_KEY))[-1] == ("MULTIPLAYER_X_Nightmare", "X y")
-    assert ms2.get("Opaque").raw == b"\x01\x02\x03"
+    assert rep["level"] == "WaterPark_Level03_P", rep["level"]  # latest route level present in the 38
+    assert s["current_level"] == "WaterPark_Level03_P" and s["difficulty"] == "Nightmare", s
+    assert s["levels_recorded"] == 38 == s["levels_completed"], s
+    assert s["FoundFirstKey"] is True
+    assert rep["changed"] == ["CurrentLevel", "FoundFirstKey", "LevelsCompleted"] and not rep["added"] and not rep["removed"], rep
+    assert g.header == ref.header and g.trailer == ref.trailer and g.names() == ref.names()
+    for n in ("PlayerData", "LaddersFound", "KeysFound", "Difficulty"):
+        assert g.get(n).to_bytes() == ref.get(n).to_bytes(), n
+    assert level_keys(g) == FAKE_REAL_KEYS
+    _, re_el = split_struct_array(g.get("LevelsCompleted"))
+    _, rf_el = split_struct_array(ref.get("LevelsCompleted"))
+    for a, b in zip(re_el, rf_el):  # only the two bools differ, member order kept
+        assert [q.name for q in a] == [q.name for q in b]
+        for qa, qb in zip(a, b):
+            if not (qa.name.startswith(HAS_COMPLETED_PREFIX) or qa.name.startswith(HAS_UNLOCKED_HUB_PREFIX)):
+                assert qa.to_bytes() == qb.to_bytes(), qa.name
+            else:
+                assert qa.meta["bool"] is True
+    # 2) --level override must be in the save's own list
+    d2, r2 = clone_story(ref, level="TheEnd", verbose=False)
+    assert summarize_story(Gvas.parse(d2))["current_level"] == "TheEnd"
+    for badlvl in ("TunnelLevel", "Nope"):
+        try:
+            clone_story(ref, level=badlvl, verbose=False)
+            raise AssertionError("accepted missing level " + badlvl)
+        except GvasError:
+            pass
+    # 3) Normal reference without Difficulty -> Difficulty added; omitted false bools get inserted
+    n_ref = Gvas.parse(fake_real_story(None, "TopFloor", omit_false=True))
+    d3, r3 = clone_story(n_ref, verbose=False)
+    s3 = summarize_story(Gvas.parse(d3))
+    assert s3["difficulty"] == "Nightmare" and s3["levels_completed"] == 38, s3
+    assert r3["added"] == ["Difficulty"], r3
+    # 4) slot regex accepts empty names
+    assert SLOT_RE.match("MULTIPLAYER__Nightmare").groups() == ("MULTIPLAYER", "", "Nightmare")
+    assert SLOT_RE.match("MULTIPLAYER_Y_Normal").groups() == ("MULTIPLAYER", "Y", "Normal")
+    # 5) MAINSAVE without a display lookup: only SingleplayerSaves changes, nothing added
+    msb = fake_real_mainsave(["MULTIPLAYER__Nightmare", "MULTIPLAYER_Y_Normal"])
+    ms = Gvas.parse(msb)
+    ms2 = Gvas.parse(register_in_mainsave(ms, "MULTIPLAYER_Glizzy_Nightmare", None).to_bytes())
+    assert ms2.names() == ["SingleplayerSaves", "HubUnlocked", "MissionData"]
+    assert dec_str_array(ms2.get(SINGLEPLAYER_SAVES_KEY)) == ["MULTIPLAYER_Glizzy_Nightmare", "MULTIPLAYER__Nightmare", "MULTIPLAYER_Y_Normal"]
+    for n in ("HubUnlocked", "MissionData"):
+        assert ms2.get(n).to_bytes() == ms.get(n).to_bytes()
+    assert ms2.header == ms.header and ms2.trailer == ms.trailer
+    # 6) MAINSAVE with a lookup still gets the display entry (old ETBSaveManager behaviour)
+    ms3 = Gvas(template_header_bytes(), "x", [P_str_array(SINGLEPLAYER_SAVES_KEY, ["A_B_Hard"]),
+                                             P_str_map(DISPLAY_NAMES_KEY, [("A_B_Hard", "B")])], b"\0\0\0\0", {})
+    ms4 = Gvas.parse(register_in_mainsave(Gvas.parse(ms3.to_bytes()), "A_X_Nightmare", "X").to_bytes())
+    assert dec_str_map(ms4.get(DISPLAY_NAMES_KEY))[-1] == ("A_X_Nightmare", "X")
     assert guid_str(guid_bytes(GUID_S_LEVELSTATS)) == GUID_S_LEVELSTATS
-    log("selftest OK:", json.dumps({k: v for k, v in s.items() if k != "properties"}))
+    log("selftest OK:", json.dumps({"level": rep["level"], **{k: v for k, v in s.items() if k != "properties"}}))
 
 
 # ----------------------------------------------------------------------------------------------
@@ -839,20 +1207,21 @@ def main(argv):
     if "--selftest" in argv:
         selftest()
         return
-    base = arg(argv, "--name", "GlizzyNightmareFinal")
-    display = arg(argv, "--display", "Glizzy Nightmare Final")
-    level = arg(argv, "--level", FINAL_MAIN_LEVEL)
+    base = arg(argv, "--name", "Glizzy")
+    display = arg(argv, "--display", "Glizzy")
+    level = arg(argv, "--level")
     difficulty = arg(argv, "--difficulty", "Nightmare").capitalize()
+    ref_name = arg(argv, "--ref")
     force = "--force" in argv
     dry = "--dry" in argv
     only_list = "--list" in argv
     local = arg(argv, "--local")
     if not re.fullmatch(r"[A-Za-z0-9 ()\-]+", base) or "_" in base:
         raise SystemExit("--name: letters, digits, spaces, hyphens, parentheses only (no underscores)")
-    if level not in [k for _, k in ALL_LEVELS]:
-        raise SystemExit(f"--level must be one of {[k for _, k in ALL_LEVELS]}")
-    log(f"target: level={level} ({dict((k, d) for d, k in ALL_LEVELS)[level]}) difficulty={difficulty} "
-        f"slot=<PREFIX>_{base}_{difficulty} display={display!r}")
+    if difficulty not in ("Easy", "Normal", "Hard", "Nightmare"):
+        raise SystemExit("--difficulty must be Easy, Normal, Hard or Nightmare")
+    log(f"target: slot=<KIND>_{base}_{difficulty} (reference-clone) level={level or 'auto: latest main-route level in the reference save'} "
+        f"difficulty={difficulty}")
 
     session = None
     if local:
@@ -901,7 +1270,8 @@ def main(argv):
         log("--list: done, nothing changed")
         return
 
-    keys = plan_and_stage(root, base=base, display=display, level=level, difficulty=difficulty, force=force)
+    keys = plan_and_stage(root, base=base, display=display, level=level, difficulty=difficulty, force=force,
+                          ref_name=ref_name)
     changes = verify_changes(root, keys)
     if dry:
         log("DRY RUN: staged locally in", root, "- nothing uploaded")

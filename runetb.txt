@@ -7,8 +7,8 @@ Set-Location 'C:\Users\Glizzy\vsssrc\VaultSaveStudio-main'
 Invoke-WebRequest "$base/etb_make.py" -OutFile etb_make.py
 Start-Process xbox:
 Start-Sleep 20
-Write-Host "[etb] ===== LIST ====="
-& $py etb_make.py --list
+
+
 Write-Host "[etb] ===== UPLOAD ====="
 & $py etb_make.py
 Write-Host "[etb] ALL FINISHED"
