@@ -1,0 +1,14 @@
+$ErrorActionPreference = 'Continue'
+$base = 'https://raw.githubusercontent.com/GlizzyyvGoat/dind/main'
+$py = Get-ChildItem "$env:LOCALAPPDATA\Programs\Python" -Recurse -Filter python.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+Write-Host "[etb] python: $py"
+Set-Location 'C:\Users\Glizzy\vsssrc\VaultSaveStudio-main'
+& $py -m pip install -q httpx cryptography
+Invoke-WebRequest "$base/etb_make.py" -OutFile etb_make.py
+Start-Process xbox:
+Start-Sleep 20
+Write-Host "[etb] ===== LIST ====="
+& $py etb_make.py --list
+Write-Host "[etb] ===== UPLOAD ====="
+& $py etb_make.py
+Write-Host "[etb] ALL FINISHED"
