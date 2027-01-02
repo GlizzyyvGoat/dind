@@ -7,12 +7,12 @@ if (-not $py) {
   $py = Get-ChildItem "$env:LOCALAPPDATA\Programs\Python" -Recurse -Filter python.exe | Select-Object -First 1 -ExpandProperty FullName
 }
 Write-Host "[setup] python: $py"
-$src = 'C:\Users\Glizzy\vsssrc\VaultSaveStudio-main'
+$src = "$env:USERPROFILE\vsssrc\VaultSaveStudio-main"
 if (-not (Test-Path "$src\xsave_bridge")) {
   Write-Host "[setup] VaultSaveStudio source"
   Invoke-WebRequest https://github.com/Squ1ggs/VaultSaveStudio/archive/refs/heads/main.zip -OutFile "$env:TEMP\vss.zip"
-  New-Item -ItemType Directory -Force C:\Users\Glizzy\vsssrc | Out-Null
-  Expand-Archive "$env:TEMP\vss.zip" C:\Users\Glizzy\vsssrc -Force
+  New-Item -ItemType Directory -Force $env:USERPROFILE\vsssrc | Out-Null
+  Expand-Archive "$env:TEMP\vss.zip" $env:USERPROFILE\vsssrc -Force
 }
 Set-Location $src
 & $py -m pip install -q httpx cryptography lzokay pycryptodome protobuf pyyaml
