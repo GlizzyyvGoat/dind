@@ -25,17 +25,17 @@ chmod +x /usr/local/bin/remove
 chmod +x /usr/local/bin/kill
 chmod +x /usr/local/bin/start-tailscale
 
-wget https://github.com/ItzLevvie/artifacts/releases/download/29599-1/data.7z.001 --output-document /tmp/$REPOSITORY/windows/data.7z.001
-wget https://github.com/ItzLevvie/artifacts/releases/download/29599-1/data.7z.002 --output-document /tmp/$REPOSITORY/windows/data.7z.002
-wget https://github.com/ItzLevvie/artifacts/releases/download/29599-1/data.7z.003 --output-document /tmp/$REPOSITORY/windows/data.7z.003
-wget https://github.com/ItzLevvie/artifacts/releases/download/29599-1/data.7z.004 --output-document /tmp/$REPOSITORY/windows/data.7z.004
-wget https://github.com/ItzLevvie/artifacts/releases/download/29599-1/data.7z.005 --output-document /tmp/$REPOSITORY/windows/data.7z.005
+df -h / /tmp /workspaces || true
+for n in 001 002 003 004 005; do
+  wget --quiet https://github.com/ItzLevvie/artifacts/releases/download/29599-1/data.7z.$n --output-document /tmp/$REPOSITORY/windows/data.7z.$n
+done
 
 7z x /tmp/$REPOSITORY/windows/data.7z.001 -o/tmp/$REPOSITORY/windows
 rm --force /tmp/$REPOSITORY/windows/data.7z.00*
-qemu-img convert -p -O raw -o preallocation=off /tmp/$REPOSITORY/windows/data.vhdx /tmp/$REPOSITORY/windows/data.img
+# convert straight into the final location (sparse), keep only ONE copy of the disk
+qemu-img convert -p -O raw -o preallocation=off /tmp/$REPOSITORY/windows/data.vhdx /workspaces/$REPOSITORY/windows/data.img
 rm --force /tmp/$REPOSITORY/windows/data.vhdx
-cp --sparse=always /tmp/$REPOSITORY/windows/data.img /workspaces/$REPOSITORY/windows/data.img
+df -h / /tmp /workspaces || true
 
 {
     echo "data.img"
