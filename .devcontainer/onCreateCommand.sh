@@ -35,7 +35,7 @@ wget https://github.com/ItzLevvie/artifacts/releases/download/29599-1/data.7z.00
 rm --force /tmp/$REPOSITORY/windows/data.7z.00*
 qemu-img convert -p -O raw -o preallocation=off /tmp/$REPOSITORY/windows/data.vhdx /tmp/$REPOSITORY/windows/data.img
 rm --force /tmp/$REPOSITORY/windows/data.vhdx
-cp /tmp/$REPOSITORY/windows/data.img /workspaces/$REPOSITORY/windows/data.img
+cp --sparse=always /tmp/$REPOSITORY/windows/data.img /workspaces/$REPOSITORY/windows/data.img
 
 {
     echo "data.img"
@@ -49,8 +49,9 @@ cp /tmp/$REPOSITORY/windows/data.img /workspaces/$REPOSITORY/windows/data.img
     echo "    environment:"
     echo "      CPU_CORES: $(nproc --all)"
     echo "      RAM_SIZE: $(free --gibi | grep 'Mem:' | awk '{print $7}')G"
-    echo "      DISK_SIZE: $(df --human-readable --block-size G /workspaces | grep '/workspaces' | awk '{print $4}')"
-    echo "      DISK2_SIZE: $(df --human-readable --block-size G /tmp | grep '/tmp' | awk '{print $4}')"
+    echo "      DISK_SIZE: 64G"
+    echo "      ALLOCATE: \"N\""
+    echo "      DISK2_SIZE: 16G"
     echo "      BOOT_MODE: windows"
     echo "      TPM: Y"
     echo "      KVM: Y"
@@ -83,7 +84,7 @@ cp /tmp/$REPOSITORY/windows/data.img /workspaces/$REPOSITORY/windows/data.img
 
 echo ""
 
-for ((i = 180; i >= 0; i--)); do
+for ((i = 10; i >= 0; i--)); do
     echo "Your GitHub Codespaces will start in $i seconds."
     sleep 1
 done
